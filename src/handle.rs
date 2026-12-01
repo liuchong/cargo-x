@@ -154,7 +154,11 @@ pub fn list(conf: &Xconf) -> i32 {
             None => match &command.kind {
                 CommandKind::Shell(cmd) => truncate(cmd, 60),
                 CommandKind::Exec { program, args } => {
-                    truncate(&format!("{program} {}", args.join(" ")), 60)
+                    if args.is_empty() {
+                        truncate(program, 60)
+                    } else {
+                        truncate(&format!("{program} {}", args.join(" ")), 60)
+                    }
                 }
                 CommandKind::Seq(seq) => format!("seq: {}", seq.join(", ")),
             },

@@ -520,6 +520,224 @@ fn alias_runs_target_command() {
 }
 
 #[test]
+fn standalone_config_works_without_cargo() {
+    let fixture = Fixture::new("standalone");
+    fs::remove_file(fixture.project.path().join("Cargo.toml")).unwrap();
+    let no_cargo = TempDir::new("without-cargo");
+    let child = fixture.project.path().join("child");
+    fs::create_dir(&child).unwrap();
+    let executable = env!("CARGO_BIN_EXE_x");
+    fixture.write_home_config("from-home = [\"report\"]\n");
+    fixture.write_project_config(&format!(
+        "[report]\ncmd = [{}, \"--version\"]\n",
+        toml_string(executable),
+    ));
+
+    let run_standalone = |cargo_env: Option<&Path>| {
+        let mut command = Command::new(executable);
+        command
+            .args(["from-home"])
+            .current_dir(&child)
+            .env("HOME", fixture.home.path())
+            .env("USERPROFILE", fixture.home.path())
+            .env("PATH", no_cargo.path());
+        match cargo_env {
+            Some(path) => {
+                command.env("CARGO", path);
+            }
+            None => {
+                command.env_remove("CARGO");
+            }
+        }
+        command.output().unwrap()
+    };
+
+    let output = run_standalone(None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!("cargo-x {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    for bad_cargo in [Path::new(""), &no_cargo.path().join("missing")] {
+        let output = run_standalone(Some(bad_cargo));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("failed to run cargo locate-project"));
+    }
+}
+
+#[test]
+fn explicit_x_and_alias_tasks_work_with_both_launchers() {
+    let fixture = Fixture::new("explicit-task-names");
+    fixture.write_project_config(&format!(
+        "{}{}",
+        command_entry("x", &print_command("x-task")),
+        command_entry("alias", &print_command("alias-task")),
+    ));
+
+    let listed = fixture.cargo_x(&["x"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("available commands:"));
+
+    for output in [
+        fixture.x(&["x"]),
+        fixture.cargo_x(&["x", "x"]),
+        fixture.cargo_x(&["--", "x"]),
+    ] {
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "x-task");
+    }
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "alias-task");
+
+    // Verify real `cargo x`, `cargo x x`, and `cargo x alias` subcommand dispatch.
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_cargo-x")).parent().unwrap();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    let joined_path = env::join_paths(paths).unwrap();
+    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let run_real_cargo = |args: &[&str]| {
+        Command::new(&cargo_bin)
+            .args(args)
+            .current_dir(fixture.project.path())
+            .env("HOME", fixture.home.path())
+            .env("USERPROFILE", fixture.home.path())
+            .env("CARGO_HOME", fixture.home.path().join(".cargo-home"))
+            .env("PATH", &joined_path)
+            .output()
+            .unwrap()
+    };
+
+    let real_list = run_real_cargo(&["x"]);
+    assert!(real_list.status.success(), "{}", stderr(&real_list));
+    assert!(stdout(&real_list).contains("available commands:"));
+    assert_eq!(stdout(&run_real_cargo(&["x", "x"])), "x-task");
+    assert_eq!(stdout(&run_real_cargo(&["x", "alias"])), "alias-task");
+
+    fixture.write_project_config(&format!(
+        "alias = [\"x\"]\n\n[x]\ncmd = {}\n",
+        toml_string(&print_command("x-detailed")),
+    ));
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "x-detailed");
+}
+
+#[test]
+fn task_and_alias_names_follow_config_source_precedence() {
+    let fixture = Fixture::new("alias-precedence");
+    fixture.write_home_config(&format!(
+        "{}[alias]\nlocal-task = \"home-task\"\n",
+        command_entry("home-task", &print_command("home")),
+    ));
+    fixture.write_project_config(&format!(
+        "{}{}{}{}[alias]\nhome-task = \"local-task\"\na = \"local-task\"\nz = \"local-task\"\nshadow = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+        command_entry("a", &print_command("same-source-task")),
+        command_entry("z", &print_command("same-source-task")),
+        command_entry("manifest-task", &print_command("shadowed-task")),
+    ));
+    fixture.write_manifest(&format!(
+        "[package.metadata.x]\n{}[package.metadata.x.alias]\nmanifest-task = \"local-task\"\n",
+        command_entry("shadow", &print_command("manifest")),
+    ));
+
+    for (task, expected) in [
+        ("local-task", "project"),
+        ("home-task", "project"),
+        ("manifest-task", "project"),
+        ("a", "project"),
+        ("z", "project"),
+        ("shadow", "manifest"),
+    ] {
+        let output = fixture.x(&[task]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), expected, "task {task}");
+    }
+
+    let output = fixture.x(&["--no-auto", "--comp-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let names = stdout(&output);
+    for name in [
+        "a",
+        "z",
+        "home-task",
+        "local-task",
+        "manifest-task",
+        "shadow",
+    ] {
+        assert_eq!(names.lines().filter(|line| *line == name).count(), 1);
+    }
+
+    // String `alias` in ~/.x.toml survives a project `[alias]` table unless
+    // that table defines its own `alias` shortcut.
+    fixture.write_home_config(&command_entry(
+        "alias",
+        &print_command("home-alias-task"),
+    ));
+    fixture.write_project_config(&format!(
+        "{}[alias]\nt = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+    ));
+    fixture.write_manifest("");
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "home-alias-task");
+
+    fixture.write_project_config(&format!(
+        "{}[alias]\nalias = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+    ));
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "project");
+}
+
+#[test]
+fn readme_quick_start_examples_expand_cleanly() {
+    let fixture = Fixture::new("readme-quickstart");
+    fixture.write_project_config(
+        r#"lint = "cargo clippy --workspace --all-targets -- -D warnings"
+ci = ["lint", "test"]
+
+[test]
+cmd = "cargo test --workspace {{args}}"
+desc = "Run workspace tests"
+cwd = "."
+"#,
+    );
+
+    let show = fixture.cargo_x(&["--show", "test"]);
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(stdout(&show).contains("cargo test --workspace {{args}}"));
+
+    let dry_run = fixture.cargo_x(&["--dry-run", "test", "--", "--lib"]);
+    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
+    assert_eq!(stdout(&dry_run), "cargo test --workspace --lib");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_script_receives_all_caller_arguments() {
+    let fixture = Fixture::new("bash-task");
+    fixture.write_project_config(
+        r#"[bash-task]
+cmd = ["bash", "-c", "set -u; items=(\"$@\"); for item in \"$@\"; do printf '<%s>\\n' \"$item\"; done; exit $(( ${#items[@]} == 0 ? 0 : 0 ))", "bash-task", "{{args}}"]
+"#,
+    );
+    let empty = fixture.x(&["bash-task"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert!(stdout(&empty).is_empty());
+
+    let output = fixture.x(&["bash-task", "--", "two words", ""]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "<two words>\n<>");
+}
+
+#[test]
 fn alias_cycle_fails_with_error() {
     let fixture = Fixture::new("alias-cycle");
     fixture.write_project_config("[alias]\na = \"b\"\nb = \"a\"\n");

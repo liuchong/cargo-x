@@ -5,13 +5,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Keys that cannot be used as command or alias names.
-const RESERVED_KEYS: [&str; 2] = ["x", "alias"];
-
-pub(crate) fn is_reserved(key: &str) -> bool {
-    RESERVED_KEYS.contains(&key)
-}
-
 pub(crate) const ARGS_PLACEHOLDER: &str = "{{args}}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,13 +108,6 @@ fn read_file(path: &Path) -> Result<String> {
         .with_context(|| format!("failed to read {}", path.display()))
 }
 
-fn check_reserved(key: &str, source: &str) -> Result<()> {
-    if is_reserved(key) {
-        bail!("command key `{key}` is reserved ({source})");
-    }
-    Ok(())
-}
-
 fn parse_detailed(d: RawDetailed, key: &str, source: &str) -> Result<Command> {
     let kind = match (d.cmd, d.seq) {
         (Some(RawCommand::Shell(cmd)), None) => CommandKind::Shell(cmd),
@@ -164,32 +150,24 @@ fn parse_detailed(d: RawDetailed, key: &str, source: &str) -> Result<Command> {
 }
 
 fn parse_table(
-    table: toml::value::Table,
+    mut table: toml::value::Table,
     source: &str,
     base_dir: Option<PathBuf>,
     conf: &mut Xconf,
 ) -> Result<()> {
-    for (key, value) in table {
-        if key == "alias" {
-            let aliases: BTreeMap<String, String> =
-                value.try_into().with_context(|| {
-                    format!("invalid [alias] table in {source}")
-                })?;
-            for (name, target) in aliases {
-                check_reserved(&name, source)?;
-                conf.aliases.insert(
-                    name,
-                    Alias {
-                        target,
-                        source: source.to_string(),
-                    },
-                );
-            }
-            continue;
+    // A table at this key defines shortcuts. A string or sequence defines a task.
+    let aliases = match table.remove("alias") {
+        Some(value @ toml::Value::Table(_)) => value
+            .try_into()
+            .with_context(|| format!("invalid [alias] table in {source}"))?,
+        Some(task) => {
+            table.insert("alias".into(), task);
+            BTreeMap::new()
         }
+        None => BTreeMap::new(),
+    };
 
-        check_reserved(&key, source)?;
-
+    for (key, value) in table {
         let raw: RawDef = value
             .try_into()
             .with_context(|| format!("invalid command `{key}` in {source}"))?;
@@ -228,7 +206,19 @@ fn parse_table(
         };
 
         command.base_dir.clone_from(&base_dir);
+        conf.aliases.remove(&key);
         conf.commands.insert(key, command);
+    }
+    // Apply shortcuts last so they win within a single source as well.
+    for (name, target) in aliases {
+        conf.commands.remove(&name);
+        conf.aliases.insert(
+            name,
+            Alias {
+                target,
+                source: source.to_string(),
+            },
+        );
     }
     Ok(())
 }
@@ -334,10 +324,17 @@ pub fn get(auto_detect: bool) -> Result<Xconf> {
     // Walk up from the cwd, collecting x.toml files below the workspace root
     // (or all the way up when outside a cargo project). Nearest file wins.
     if let Some(cwd) = &cwd {
+        let workspace_canon = workspace
+            .as_deref()
+            .and_then(|dir| fs::canonicalize(dir).ok());
         let mut chain: Vec<PathBuf> = Vec::new();
         let mut dir = Some(cwd.as_path());
         while let Some(d) = dir {
-            if workspace.as_deref() == Some(d) {
+            let at_workspace = workspace.as_deref() == Some(d)
+                || workspace_canon.as_deref().is_some_and(|ws| {
+                    fs::canonicalize(d).ok().as_deref() == Some(ws)
+                });
+            if at_workspace {
                 break; // workspace x.toml already loaded above
             }
             let candidate = d.join("x.toml");
@@ -430,19 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_x_command() {
-        let home = temp_dir("reserved");
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join(".x.toml"), "x = \"cargo test\"\n").unwrap();
-
-        let err = get_from(Some(&home), None).unwrap_err();
-
-        assert!(err.to_string().contains("command key `x` is reserved"));
-
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
     fn parses_detailed_command() {
         let home = temp_dir("detailed");
         fs::create_dir_all(&home).unwrap();
@@ -503,6 +487,99 @@ mod tests {
         assert!(err.to_string().contains("exactly one of `cmd` or `seq`"));
 
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn parses_x_and_non_table_alias_tasks_and_enforces_precedence() {
+        let home = temp_dir("alias-compat-home");
+        let root = temp_dir("alias-compat-root");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        // Case 1: home `x` and `alias` string tasks survive `[alias]` in root,
+        // while same-source `[alias]` wins over `a`/`z` and cross-source `from_home`
+        // alias overrides home `from_home` command, and root `taken_by_cmd`
+        // command overrides home `taken_by_cmd` alias.
+        fs::write(
+            home.join(".x.toml"),
+            "x = \"echo home-x\"\nalias = \"echo home-alias\"\nfrom_home = \"echo h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "taken_by_cmd = \"echo root-cmd\"\na = \"echo a\"\nz = \"echo z\"\n\n[alias]\nt = \"taken_by_cmd\"\na = \"taken_by_cmd\"\nz = \"taken_by_cmd\"\nfrom_home = \"taken_by_cmd\"\n",
+        )
+        .unwrap();
+
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert_eq!(conf.commands.get("x").and_then(shell), Some("echo home-x"));
+        assert_eq!(
+            conf.commands.get("alias").and_then(shell),
+            Some("echo home-alias")
+        );
+        assert_eq!(
+            conf.commands.get("taken_by_cmd").and_then(shell),
+            Some("echo root-cmd")
+        );
+        assert!(!conf.aliases.contains_key("taken_by_cmd"));
+        assert!(!conf.commands.contains_key("from_home"));
+        assert_eq!(
+            conf.aliases.get("from_home").map(|a| a.target.as_str()),
+            Some("taken_by_cmd")
+        );
+        for name in ["a", "z"] {
+            assert!(!conf.commands.contains_key(name));
+            assert_eq!(
+                conf.aliases.get(name).map(|a| a.target.as_str()),
+                Some("taken_by_cmd")
+            );
+        }
+
+        // Case 2: higher-precedence non-table `alias` and command override lower aliases.
+        fs::write(
+            home.join(".x.toml"),
+            "from_home = \"echo h\"\n\n[alias]\ntaken_by_cmd = \"from_home\"\nalias = \"from_home\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "taken_by_cmd = \"echo root-cmd\"\nalias = \"echo root-alias\"\n",
+        )
+        .unwrap();
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert_eq!(
+            conf.commands.get("taken_by_cmd").and_then(shell),
+            Some("echo root-cmd")
+        );
+        assert_eq!(
+            conf.commands.get("alias").and_then(shell),
+            Some("echo root-alias")
+        );
+        assert!(!conf.aliases.contains_key("taken_by_cmd"));
+        assert!(!conf.aliases.contains_key("alias"));
+
+        // Case 3: higher-precedence `[alias]` entry named `alias` overrides home `alias` task.
+        fs::write(home.join(".x.toml"), "alias = \"echo home-alias\"\n")
+            .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "local = \"echo l\"\n\n[alias]\nalias = \"local\"\n",
+        )
+        .unwrap();
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert!(!conf.commands.contains_key("alias"));
+        assert_eq!(
+            conf.aliases.get("alias").map(|a| a.target.as_str()),
+            Some("local")
+        );
+
+        // Case 4: invalid `[alias]` table still errors clearly.
+        fs::write(root.join("x.toml"), "[alias]\nbad = 123\n").unwrap();
+        let err = get_from(None, Some(&root)).unwrap_err();
+        assert!(err.to_string().contains("invalid [alias] table"), "{err}");
+
+        fs::remove_dir_all(home).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -36,6 +36,15 @@ t = "test"
 
 A named table takes either `cmd` or `seq`. A string `cmd` runs through `sh -c` on Unix or `cmd.exe /c` on Windows. Use this form for shell syntax. An array `cmd` takes a program as its first element and passes the following elements as literal arguments. Use a native executable for direct argument forwarding. Use a shell command to invoke Windows batch files or built-in commands.
 
+For a script that uses Bash syntax, choose Bash explicitly:
+
+```toml
+[build]
+cmd = ["bash", "./tools/build.sh", "{{args}}"]
+```
+
+For an inline script such as `cmd = ["bash", "-c", "build_tool \"$@\"", "build", "{{args}}"]`, `build` is Bash's `$0`. Caller arguments follow it and are available through `"$@"`.
+
 In an array, put `"{{args}}"` in its own element to insert the caller's arguments at that position. With no caller arguments, the element is omitted. In a string, the same marker inserts shell-escaped text. If the marker is absent, caller arguments are appended. For example, `cargo x test -- --locked` above passes `--locked` as a separate argument before `--workspace`. Shell commands require Unicode caller arguments.
 
 | Field | Behavior |
@@ -52,11 +61,13 @@ In an array, put `"{{args}}"` in its own element to insert the caller's argument
 
 For cache fingerprints, cargo-x checks input paths, sizes, and modification times, along with arguments and explicit execution settings. Use `inputs` to narrow the scope. Keep environment-dependent tasks uncached when their inherited environment can change the result. Add `.x-cache/` to the project's ignore file when enabling caching.
 
-`alias` is the table for task shortcuts. `x` and `alias` are reserved task names.
+Use `[alias]` for task shortcuts. In the same file or metadata section, a shortcut takes precedence over a task with the same name. A top-level string or sequence named `alias` defines an ordinary task.
+
+You can define a task named `x`. Run it with `x x`, `cargo x x`, or `cargo-x -- x`; running `cargo-x x` directly treats the first `x` as Cargo's subcommand argument and lists tasks instead.
 
 ## Where tasks come from
 
-Later definitions override earlier definitions of the same name.
+Later definitions override earlier tasks or shortcuts of the same name.
 
 1. Auto-detected tasks.
 2. `~/.x.toml`.
@@ -65,6 +76,8 @@ Later definitions override earlier definitions of the same name.
 5. `[package.metadata.x]` in the current package manifest.
 
 From any workspace member, you can see tasks defined in the workspace root. A root task with `cwd = "."` runs from the workspace root even when invoked from a member.
+
+For a machine without Cargo, use the standalone `x` or `cargo-x` executable. Both still load `~/.x.toml` and search for `x.toml` from the current directory up through its parents.
 
 For Rust projects with a `Cargo.toml`, cargo-x offers `build`, `test`, `check`, `clippy`, `fmt`, `doc`, `run`, `bench`, `release`, and `update`. It also discovers scripts and tasks from the project's existing build files. Use `cargo x --list` to see discovered names and their sources, and `cargo x --show <task>` to inspect the command it will run.
 
@@ -103,7 +116,7 @@ Add the Cargo alias to the workspace's `.cargo/config.toml`.
 x = ["run", "--quiet", "--locked", "--package", "project-commands", "--"]
 ```
 
-Generate or update the workspace lockfile and commit it together with the entry point, Cargo configuration, and `x.toml`. Run `cargo x --version` and `cargo x --list` from the workspace root or a member. Cargo builds the pinned runner on first use. Use the workspace member name in the alias so it resolves from subdirectories.
+Generate or update the workspace lockfile and commit it together with the entry point, Cargo configuration, and `x.toml`. Run `cargo x --version` and `cargo x --list` from the workspace root or a member. Cargo builds the pinned runner on first use. Use the workspace member name in the alias so it resolves from subdirectories, and keep that package name distinct from `cargo-x` so `cargo x x` forwards `x` to the task.
 
 Tasks can invoke project-specific programs through the same file. For example, if the workspace has a `project-tools` package, register its generator like this.
 

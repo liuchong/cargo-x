@@ -8,7 +8,7 @@
 //! Detected commands form the lowest-precedence config layer: any command
 //! defined in ~/.x.toml, x.toml, or [package.metadata.x] overrides them.
 
-use super::config::{is_reserved, Command, CommandKind, Xconf};
+use super::config::{Command, CommandKind, Xconf};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -53,7 +53,7 @@ fn insert(
     source: &str,
     base_dir: &Path,
 ) {
-    if is_reserved(name) {
+    if matches!(name, "x" | "alias") {
         return;
     }
     conf.commands

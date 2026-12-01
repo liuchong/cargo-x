@@ -20,7 +20,7 @@ lint = "cargo clippy --workspace --all-targets -- -D warnings"
 ci = ["lint", "test"]
 
 [test]
-cmd = ["cargo", "test", "--workspace", "{{args}}"]
+cmd = "cargo test --workspace {{args}}"
 desc = "Run workspace tests"
 cwd = "."
 ```
@@ -32,7 +32,7 @@ cargo x test -- --lib
 cargo x ci
 ```
 
-A string command runs through the system shell, so it can use pipes and redirects. An array in `cmd` starts a program directly and keeps argument boundaries intact. Use `cwd` and `env` to make the execution context explicit. Add prerequisites with `deps`, opt in to incremental execution with `cache` and `inputs`, or run a task again on file changes with `--watch`.
+A string command runs through the system shell, so it can use pipes and redirects. Starting in `0.4.2`, `cmd` in a named table can also be an array such as `["cargo", "test", "--workspace", "{{args}}"]` to invoke a program directly and keep argument boundaries intact. Use `cwd` and `env` to make the execution context explicit. Add prerequisites with `deps`, opt in to incremental execution with `cache` and `inputs`, or run a task again on file changes with `--watch`.
 
 ## Guides
 

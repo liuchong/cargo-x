@@ -1,17 +1,30 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::env;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Command;
 
 pub fn root(workspace: bool) -> Result<Option<PathBuf>> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = env::var_os("CARGO");
+    if let Some(configured) = &cargo {
+        if configured.is_empty() {
+            bail!("failed to run cargo locate-project: CARGO is empty");
+        }
+    }
 
-    let mut cmd = Command::new(cargo);
+    let mut cmd = Command::new(cargo.as_deref().unwrap_or("cargo".as_ref()));
     cmd.args(["locate-project", "--message-format", "plain"]);
     if workspace {
         cmd.arg("--workspace");
     }
-    let output = cmd.output().context("failed to run cargo locate-project")?;
+    let output = match cmd.output() {
+        Err(error)
+            if cargo.is_none() && error.kind() == ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        result => result.context("failed to run cargo locate-project")?,
+    };
 
     if !output.status.success() {
         return Ok(None);
