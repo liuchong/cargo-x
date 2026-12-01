@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -79,9 +80,18 @@ impl Fixture {
     }
 
     fn run(&self, bin: &str, args: &[&str]) -> Output {
+        self.run_in(bin, args.iter().map(OsString::from), self.project.path())
+    }
+
+    fn run_in(
+        &self,
+        bin: &str,
+        args: impl IntoIterator<Item = OsString>,
+        cwd: &Path,
+    ) -> Output {
         let mut cmd = Command::new(bin);
         cmd.args(args)
-            .current_dir(self.project.path())
+            .current_dir(cwd)
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path());
 
@@ -167,6 +177,160 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+#[test]
+fn direct_tasks_preserve_arguments_and_execution_settings() {
+    let fixture = Fixture::new("direct-tasks");
+    let work = fixture.project.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let probe_name = format!("argv-probe{}", env::consts::EXE_SUFFIX);
+    let build =
+        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/argv_probe.rs"),
+            )
+            .arg("-o")
+            .arg(work.join(&probe_name))
+            .output()
+            .unwrap();
+    assert!(build.status.success(), "{}", stderr(&build));
+    fs::write(fixture.project.path().join("input.txt"), "test").unwrap();
+    fixture.write_project_config(&format!(
+        r#"
+[prepare]
+cmd = ["./{probe_name}"]
+cwd = "work"
+env = {{ PROBE_STEP = "prepare", PROBE_STATUS = "0" }}
+
+[forward]
+cmd = ["./{probe_name}", "head", "{{{{args}}}}", "tail"]
+cwd = "work"
+env = {{ PROBE_STEP = "forward", PROBE_STATUS = "23" }}
+deps = ["prepare"]
+
+[cached]
+cmd = ["./{probe_name}"]
+cwd = "work"
+env = {{ PROBE_STEP = "cached", PROBE_STATUS = "0" }}
+cache = true
+inputs = ["input.txt"]
+"#
+    ));
+
+    let args = ["a b", "%PROBE_STEP%", "a\"b", "&|<>", "", "trailing\\"];
+    let mut cli = vec![OsString::from("forward"), OsString::from("--")];
+    cli.extend(args.iter().map(OsString::from));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        cli.push(OsString::from_vec(vec![b'a', 0xff]));
+    }
+
+    let output = fixture.run_in(
+        env!("CARGO_BIN_EXE_x"),
+        cli.clone(),
+        fixture.project.path(),
+    );
+    assert_eq!(output.status.code(), Some(23), "{}", stderr(&output));
+    let mut expected = vec![
+        "prepare".into(),
+        "work".into(),
+        "forward".into(),
+        "work".into(),
+        "\"head\"".into(),
+    ];
+    expected.extend(cli[2..].iter().map(|arg| format!("{arg:?}")));
+    expected.push("\"tail\"".into());
+    assert_eq!(stdout(&output), expected.join("\n"));
+
+    let dry_run = fixture.x(&["--dry-run", "forward", "with space"]);
+    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
+    assert!(stdout(&dry_run).contains("\"head\", \"with space\", \"tail\""));
+    assert!(stdout(&fixture.x(&["--show", "forward"])).contains("{{args}}"));
+    assert!(stdout(&fixture.x(&["--list"])).contains("forward"));
+
+    let first = fixture.x(&["cached", "a b"]);
+    let second = fixture.x(&["cached", "a b"]);
+    let different = fixture.x(&["cached", "a", "b"]);
+    assert!(
+        first.status.success()
+            && second.status.success()
+            && different.status.success()
+    );
+    assert_eq!(stdout(&first), "cached\nwork\n\"a b\"");
+    assert!(stdout(&second).is_empty());
+    assert!(stderr(&second).contains("(cached)"));
+    assert_eq!(stdout(&different), "cached\nwork\n\"a\"\n\"b\"");
+}
+
+#[test]
+fn sequence_rejects_arguments_before_running_dependencies() {
+    let fixture = Fixture::new("sequence-arguments");
+    let mut config =
+        command_entry("prepare", &print_command("unexpected preparation"));
+    config
+        .push_str("\n[sequence]\nseq = [\"prepare\"]\ndeps = [\"prepare\"]\n");
+    fixture.write_project_config(&config);
+
+    let output = fixture.x(&["sequence", "extra"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("is a sequence"));
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn workspace_tasks_are_visible_from_a_member_directory() {
+    let fixture = Fixture::new("workspace-config");
+    let root = fixture.project.path();
+    let member = root.join("member");
+    let nested = member.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("lib.rs"), "").unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+[package.metadata.x]
+shared = "package task"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["member"]
+resolver = "2"
+[workspace.metadata.x]
+shared = "workspace task"
+from_manifest = "workspace metadata"
+"#,
+    )
+    .unwrap();
+    fixture.write_project_config(&format!(
+        "shared = \"root task\"\n[roots]\ncmd = {}\ncwd = \".\"\n",
+        toml_string(&print_command("root task")),
+    ));
+    fs::write(member.join("x.toml"), "shared = \"member task\"\n").unwrap();
+
+    let run = |args: &[&str]| {
+        fixture.run_in(
+            env!("CARGO_BIN_EXE_x"),
+            args.iter().map(OsString::from),
+            &nested,
+        )
+    };
+    assert_eq!(stdout(&run(&["--dry-run", "shared"])), "package task");
+    assert_eq!(
+        stdout(&run(&["--dry-run", "from_manifest"])),
+        "workspace metadata"
+    );
+    assert_eq!(stdout(&run(&["roots"])), "root task");
 }
 
 #[test]
@@ -678,7 +842,7 @@ fn deps_run_in_parallel_and_gate_the_command() {
         "{}{}{}",
         command_entry("a", &append_command("out_a.txt", "a")),
         command_entry("b", &append_command("out_b.txt", "b")),
-        &format!(
+        format_args!(
             "[main]\ncmd = {}\ndeps = [\"a\", \"b\"]\n",
             toml_string(&append_command("out_main.txt", "main")),
         ),
@@ -698,7 +862,7 @@ fn failing_dep_prevents_the_command() {
     fixture.write_project_config(&format!(
         "{}{}",
         command_entry("bad", &exit_command(5)),
-        &format!(
+        format_args!(
             "[main]\ncmd = {}\ndeps = [\"bad\"]\n",
             toml_string(&append_command("out.txt", "main")),
         ),
@@ -715,11 +879,11 @@ fn dependency_cycle_is_detected() {
     let fixture = Fixture::new("deps-cycle");
     fixture.write_project_config(&format!(
         "{}{}",
-        &format!(
+        format_args!(
             "[a]\ncmd = {}\ndeps = [\"b\"]\n",
             toml_string(&print_command("a")),
         ),
-        &format!(
+        format_args!(
             "[b]\ncmd = {}\ndeps = [\"a\"]\n",
             toml_string(&print_command("b")),
         ),

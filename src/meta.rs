@@ -3,11 +3,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub fn root() -> Result<Option<PathBuf>> {
+pub fn root(workspace: bool) -> Result<Option<PathBuf>> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
     let mut cmd = Command::new(cargo);
     cmd.args(["locate-project", "--message-format", "plain"]);
+    if workspace {
+        cmd.arg("--workspace");
+    }
     let output = cmd.output().context("failed to run cargo locate-project")?;
 
     if !output.status.success() {

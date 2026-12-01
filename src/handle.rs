@@ -1,12 +1,13 @@
-use super::config::{Command, CommandKind, Xconf};
+use super::config::{Command, CommandKind, Xconf, ARGS_PLACEHOLDER};
 use super::fingerprint;
 use super::sys_cfg::{SHELL_ARG, SHELL_CMD};
 use std::collections::hash_map::DefaultHasher;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcCommand, ExitStatus};
 use std::time::Duration;
 
@@ -69,12 +70,53 @@ pub fn interpolate(tpl: &str, args: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
 
-    if tpl.contains("{{args}}") {
-        tpl.replace("{{args}}", &joined)
+    if tpl.contains(ARGS_PLACEHOLDER) {
+        tpl.replace(ARGS_PLACEHOLDER, &joined)
     } else if joined.is_empty() {
         tpl.to_string()
     } else {
         format!("{tpl} {joined}")
+    }
+}
+
+fn expand_args(template: &[String], args: &[OsString]) -> Vec<OsString> {
+    let mut expanded = Vec::new();
+    let mut inserted = false;
+    for item in template {
+        if item == ARGS_PLACEHOLDER {
+            expanded.extend_from_slice(args);
+            inserted = true;
+        } else {
+            expanded.push(item.into());
+        }
+    }
+    if !inserted {
+        expanded.extend_from_slice(args);
+    }
+    expanded
+}
+
+#[derive(Hash)]
+enum Invocation<'a> {
+    Shell(String),
+    Exec {
+        program: &'a str,
+        args: Vec<OsString>,
+    },
+}
+
+impl Invocation<'_> {
+    fn display(&self) -> String {
+        match self {
+            Self::Shell(cmd) => cmd.clone(),
+            Self::Exec { program, args } => {
+                let argv: Vec<_> =
+                    std::iter::once(std::ffi::OsStr::new(program))
+                        .chain(args.iter().map(OsString::as_os_str))
+                        .collect();
+                format!("{argv:?}")
+            }
+        }
     }
 }
 
@@ -111,6 +153,9 @@ pub fn list(conf: &Xconf) -> i32 {
             Some(desc) => desc.clone(),
             None => match &command.kind {
                 CommandKind::Shell(cmd) => truncate(cmd, 60),
+                CommandKind::Exec { program, args } => {
+                    truncate(&format!("{program} {}", args.join(" ")), 60)
+                }
                 CommandKind::Seq(seq) => format!("seq: {}", seq.join(", ")),
             },
         };
@@ -143,6 +188,10 @@ pub fn show(name: &str, conf: &Xconf) -> i32 {
     }
     match &command.kind {
         CommandKind::Shell(cmd) => println!("cmd:     {cmd}"),
+        CommandKind::Exec { program, args } => {
+            let argv: Vec<_> = std::iter::once(program).chain(args).collect();
+            println!("cmd:     {argv:?}");
+        }
         CommandKind::Seq(seq) => println!("seq:     {}", seq.join(", ")),
     }
     if let Some(cwd) = &command.cwd {
@@ -172,20 +221,38 @@ pub fn comp_commands(conf: &Xconf) {
     }
 }
 
-fn exec(sys_cmd: &str, command: &Command) -> io::Result<ExitStatus> {
-    let mut proc = ProcCommand::new(SHELL_CMD);
-    proc.arg(SHELL_ARG).arg(sys_cmd);
+fn exec(
+    invocation: &Invocation<'_>,
+    command: &Command,
+    cwd: Option<&Path>,
+) -> io::Result<ExitStatus> {
+    let mut proc = match invocation {
+        Invocation::Shell(cmd) => {
+            let mut proc = ProcCommand::new(SHELL_CMD);
+            proc.arg(SHELL_ARG).arg(cmd);
+            proc
+        }
+        Invocation::Exec { program, args } => {
+            let path = Path::new(program);
+            let mut proc = match cwd {
+                Some(cwd)
+                    if path.is_relative() && path.components().count() > 1 =>
+                {
+                    ProcCommand::new(std::path::absolute(cwd.join(path))?)
+                }
+                _ => ProcCommand::new(path),
+            };
+            proc.args(args);
+            proc
+        }
+    };
 
     for (key, value) in &command.env {
         proc.env(key, value);
     }
 
-    if let Some(cwd) = &command.cwd {
-        let dir = match &command.base_dir {
-            Some(base) => base.join(cwd),
-            None => PathBuf::from(cwd),
-        };
-        proc.current_dir(dir);
+    if let Some(cwd) = cwd {
+        proc.current_dir(cwd);
     }
 
     proc.status()
@@ -219,8 +286,12 @@ fn cache_file(command: &Command, name: &str) -> Option<PathBuf> {
         .map(|base| base.join(".x-cache").join(safe))
 }
 
-/// Hash the command's inputs together with the expanded command line.
-fn command_fingerprint(command: &Command, final_cmd: &str) -> u64 {
+/// Hash the inputs and the execution settings that can change the result.
+fn command_fingerprint(
+    command: &Command,
+    invocation: &Invocation<'_>,
+    cwd: Option<&Path>,
+) -> u64 {
     let base = command
         .base_dir
         .clone()
@@ -233,30 +304,40 @@ fn command_fingerprint(command: &Command, final_cmd: &str) -> u64 {
 
     let mut hasher = DefaultHasher::new();
     files.hash(&mut hasher);
-    final_cmd.hash(&mut hasher);
+    invocation.hash(&mut hasher);
+    command.env.hash(&mut hasher);
+    match cwd {
+        Some(dir) => dir.hash(&mut hasher),
+        None => env::current_dir().ok().as_deref().hash(&mut hasher),
+    }
     hasher.finish()
 }
 
-fn run_shell(
+fn run_invocation(
     name: &str,
-    tpl: &str,
-    args: &[String],
+    invocation: Invocation<'_>,
     command: &Command,
     opts: &Opts,
 ) -> i32 {
-    let final_cmd = interpolate(tpl, args);
-
     if opts.dry_run {
-        println!("{final_cmd}");
+        println!("{}", invocation.display());
         return 0;
     }
+
+    let cwd = command.cwd.as_deref().map(|cwd| {
+        command
+            .base_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."))
+            .join(cwd)
+    });
 
     // Incremental cache: skip when inputs have not changed since the
     // last successful run.
     let mut cache_write: Option<(PathBuf, u64)> = None;
     if command.cache {
         if let Some(path) = cache_file(command, name) {
-            let fp = command_fingerprint(command, &final_cmd);
+            let fp = command_fingerprint(command, &invocation, cwd.as_deref());
             let hit = fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
@@ -269,16 +350,16 @@ fn run_shell(
         }
     }
 
-    if command.confirm && !ask_confirm(name, &final_cmd) {
+    if command.confirm && !ask_confirm(name, &invocation.display()) {
         eprintln!("aborted");
         return 1;
     }
 
     if !opts.quiet {
-        eprintln!("==> {final_cmd}");
+        eprintln!("==> {}", invocation.display());
     }
 
-    let code = match exec(&final_cmd, command) {
+    let code = match exec(&invocation, command, cwd.as_deref()) {
         Ok(status) => status.code().unwrap_or(1),
         Err(err) => {
             eprintln!("failed to execute <{name}>: {err}");
@@ -336,7 +417,7 @@ fn run_deps(
 
 fn run_inner(
     name: &str,
-    args: &[String],
+    args: &[OsString],
     conf: &Xconf,
     opts: &Opts,
     stack: &mut Vec<String>,
@@ -364,31 +445,55 @@ fn run_inner(
         );
         return 1;
     }
+    if matches!(command.kind, CommandKind::Seq(_)) && !args.is_empty() {
+        eprintln!(
+            "command <{name}> is a sequence; extra arguments are not supported"
+        );
+        return 1;
+    }
     stack.push(name.to_string());
 
     // Dependencies run first, in parallel, and gate the command itself.
     if !command.deps.is_empty() {
-        if !args.is_empty() {
-            eprintln!(
-                "command <{name}> has dependencies; extra arguments are not supported"
-            );
-            return 1;
-        }
         let code = run_deps(&command.deps, conf, opts, stack);
         if code != 0 {
+            stack.pop();
             return code;
         }
     }
 
     let code = match &command.kind {
-        CommandKind::Shell(tpl) => run_shell(name, tpl, args, command, opts),
-        CommandKind::Seq(steps) => {
-            if !args.is_empty() {
-                eprintln!(
-                    "command <{name}> is a sequence; extra arguments are not supported"
-                );
-                return 1;
+        CommandKind::Shell(template) => {
+            let args: Option<Vec<_>> = args
+                .iter()
+                .map(|arg| arg.to_str().map(str::to_owned))
+                .collect();
+            match args {
+                Some(args) => run_invocation(
+                    name,
+                    Invocation::Shell(interpolate(template, &args)),
+                    command,
+                    opts,
+                ),
+                None => {
+                    eprintln!("command <{name}> has a non-Unicode argument; use a `cmd` array to pass it unchanged");
+                    1
+                }
             }
+        }
+        CommandKind::Exec {
+            program,
+            args: template,
+        } => {
+            let args = expand_args(template, args);
+            run_invocation(
+                name,
+                Invocation::Exec { program, args },
+                command,
+                opts,
+            )
+        }
+        CommandKind::Seq(steps) => {
             let mut code = 0;
             for step in steps {
                 code = run_inner(step, &[], conf, opts, stack);
@@ -414,7 +519,7 @@ fn watch_dir(name: &str, conf: &Xconf) -> PathBuf {
 }
 
 /// Run the command, then re-run it whenever files change. Never returns.
-fn watch(name: &str, args: &[String], conf: &Xconf, opts: &Opts) -> ! {
+fn watch(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> ! {
     eprintln!("watching for changes (ctrl-c to stop)");
     loop {
         let mut stack = Vec::new();
@@ -432,7 +537,7 @@ fn watch(name: &str, args: &[String], conf: &Xconf, opts: &Opts) -> ! {
     }
 }
 
-pub fn run(name: &str, args: &[String], conf: &Xconf, opts: &Opts) -> i32 {
+pub fn run(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> i32 {
     if opts.watch {
         watch(name, args, conf, opts);
     }
