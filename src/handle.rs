@@ -568,12 +568,17 @@ mod tests {
 
     #[test]
     fn interpolate_replaces_placeholder() {
+        let quoted = if cfg!(windows) {
+            "\"foo bar\""
+        } else {
+            "'foo bar'"
+        };
         assert_eq!(
             interpolate(
                 "cargo test {{args}} --verbose",
                 &strings(&["foo bar"])
             ),
-            "cargo test 'foo bar' --verbose"
+            format!("cargo test {quoted} --verbose")
         );
     }
 
