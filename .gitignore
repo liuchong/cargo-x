@@ -1,5 +1,6 @@
 # Rust
 /target
+/.x-cache
 **/*.rs.bk
 
 # Temporary files

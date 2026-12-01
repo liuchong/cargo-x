@@ -8,6 +8,7 @@ mod meta;
 
 use anyhow::{bail, Context, Result};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::process::exit;
@@ -53,20 +54,20 @@ CONFIG:
     Commands are read from these places; later ones win on key conflicts:
       0. auto-detected from the project itself (see below)
       1. ~/.x.toml
-      2. x.toml next to the current package Cargo.toml
-      3. x.toml files found walking up from the current directory
-      4. [package.metadata.x] in the current package Cargo.toml
+      2. [workspace.metadata.x] in the workspace Cargo.toml
+      3. workspace root x.toml and root package metadata (from members)
+      4. other x.toml files down to the current directory
+      5. [package.metadata.x] in the current package Cargo.toml
 
 DETECTION:
     Without any configuration, x still works:
       - cargo projects get build/test/check/clippy/fmt/doc/run/bench/...
-      - package.json scripts are bridged (npm/pnpm/yarn/bun by lockfile)
-      - Makefile, justfile and Taskfile.yml targets become commands
+      - existing project build files can supply tasks (see x --list)
 
     Simple:       test = \"cargo test --workspace\"
     Sequence:     ci = [\"lint\", \"test\"]
     Detailed:     [test]
-                  cmd = \"cargo test {{args}}\"
+                  cmd = [\"cargo\", \"test\", \"{{args}}\"]
                   desc = \"Run tests\"
                   env = { RUST_LOG = \"debug\" }
                   cwd = \"crates/core\"
@@ -90,6 +91,10 @@ build = \"cargo build --workspace --all-targets\"
 # ci = [\"lint\", \"test\"]
 
 # Detailed form:
+# [check-fast]
+# cmd = [\"cargo\", \"check\", \"--locked\", \"{{args}}\"]
+# cwd = \".\"
+#
 # [release]
 # cmd = \"cargo build --release\"
 # desc = \"Optimized build\"
@@ -101,12 +106,11 @@ build = \"cargo build --workspace --all-targets\"
 ";
 
 const COMPLETIONS_BASH: &str = "\
-# bash completion for cargo-x — source this file or save it under
-# /etc/bash_completion.d/ or ~/.local/share/bash-completion/completions/x
+# bash completion for cargo-x. Source this file or save it to your completion directory.
 _x() {
     local cur=\"${COMP_WORDS[COMP_CWORD]}\"
     if [ \"$COMP_CWORD\" -eq 1 ]; then
-        COMPREPLY=($(compgen -W \"$(x --comp-commands 2>/dev/null)\" -- \"$cur\"))
+        COMPREPLY=($(compgen -W \"$(x --comp-commands 2>&-)\" -- \"$cur\"))
     fi
 }
 complete -F _x x cargo-x
@@ -118,7 +122,7 @@ const COMPLETIONS_ZSH: &str = "\
 _x() {
     if (( CURRENT == 2 )); then
         local -a cmds
-        cmds=(${(f)\"$(x --comp-commands 2>/dev/null)\"})
+        cmds=(${(f)\"$(x --comp-commands 2>&-)\"})
         _describe 'command' cmds
     fi
 }
@@ -127,8 +131,8 @@ compdef _x x cargo-x
 
 const COMPLETIONS_FISH: &str = "\
 # fish completion for cargo-x — save as ~/.config/fish/completions/x.fish
-complete -c x -n '__fish_use_subcommand' -a '(x --comp-commands 2>/dev/null)'
-complete -c cargo-x -n '__fish_use_subcommand' -a '(x --comp-commands 2>/dev/null)'
+complete -c x -n '__fish_use_subcommand' -a '(x --comp-commands 2>&-)'
+complete -c cargo-x -n '__fish_use_subcommand' -a '(x --comp-commands 2>&-)'
 ";
 
 fn completions(shell: &str) -> Result<&'static str> {
@@ -155,93 +159,115 @@ fn init() -> Result<()> {
     Ok(())
 }
 
+fn is_cargo_subcommand(executable: &OsStr) -> bool {
+    let Some(name) = Path::new(executable).file_name().and_then(OsStr::to_str)
+    else {
+        return false;
+    };
+    #[cfg(unix)]
+    return name == sys_cfg::MAIN_CMD;
+    #[cfg(windows)]
+    return name.eq_ignore_ascii_case(sys_cfg::MAIN_CMD)
+        || name.eq_ignore_ascii_case("cargo-x");
+}
+
+/// Run the CLI using the process arguments, exiting with the task's status on failure.
 pub fn start() -> Result<()> {
-    let mut argv: Vec<String> = env::args().collect();
-
-    // To allow running both as `cargo-x` and `cargo x`
-    if argv.len() >= 2 && argv[0].ends_with(sys_cfg::MAIN_CMD) && argv[1] == "x"
+    let mut args = env::args_os();
+    let executable = args.next();
+    let mut args = args.peekable();
+    // Cargo passes its external subcommand name before the remaining arguments.
+    if executable.as_deref().is_some_and(is_cargo_subcommand)
+        && args.peek().is_some_and(|arg| arg == "x")
     {
-        argv.remove(1);
+        args.next();
     }
-    let args = &argv[1..];
+    let code = run_os(args)?;
+    if code != 0 {
+        exit(code);
+    }
+    Ok(())
+}
 
+/// Run cargo-x with arguments after the executable name and return its exit code.
+///
+/// For a workspace entry point, pass `std::env::args_os().skip(1)` and exit
+/// with the returned code. Task names and runner flags must be Unicode. A task
+/// declared with a `cmd` array can receive platform-native argument strings.
+pub fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<i32> {
+    let mut args = args.into_iter();
     let mut opts = handle::Opts::default();
     let mut auto_detect = true;
-    let mut cmd_name: Option<String> = None;
-    let mut cmd_args: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-
-        // Everything after the command name (or after `--`) belongs to it.
-        if cmd_name.is_some() {
-            cmd_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        match arg.as_str() {
+    let cmd_name = loop {
+        let Some(arg) = args.next() else { break None };
+        match arg
+            .to_str()
+            .context("task names and cargo-x options must be Unicode")?
+        {
             "-h" | "--help" => {
                 print!("{HELP}");
-                return Ok(());
+                return Ok(0);
             }
             "-V" | "--version" => {
                 println!("cargo-x {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+                return Ok(0);
             }
             "-l" | "--list" => {
                 let conf = config::get(auto_detect)?;
-                exit(handle::list(&conf));
+                return Ok(handle::list(&conf));
             }
             "-s" | "--show" => {
                 let name =
-                    args.get(i + 1).context("--show needs a command name")?;
-                let name = name.clone();
+                    args.next().context("--show needs a command name")?;
+                let name =
+                    name.to_str().context("task names must be Unicode")?;
                 let conf = config::get(auto_detect)?;
-                exit(handle::show(&name, &conf));
+                return Ok(handle::show(name, &conf));
             }
-            "--init" => return init(),
+            "--init" => {
+                init()?;
+                return Ok(0);
+            }
             "--completions" => {
                 let shell = args
-                    .get(i + 1)
-                    .context("--completions needs a shell: bash|zsh|fish")?;
+                    .next()
+                    .context("--completions needs a shell (bash|zsh|fish)")?;
+                let shell =
+                    shell.to_str().context("shell names must be Unicode")?;
                 print!("{}", completions(shell)?);
-                return Ok(());
+                return Ok(0);
             }
             "--comp-commands" => {
                 // Hidden flag used by shell completion scripts.
                 let conf = config::get(auto_detect)?;
                 handle::comp_commands(&conf);
-                return Ok(());
+                return Ok(0);
             }
             "-n" | "--dry-run" => opts.dry_run = true,
             "-q" | "--quiet" => opts.quiet = true,
             "-w" | "--watch" => opts.watch = true,
             "--no-auto" => auto_detect = false,
-            "--" => {
-                if let Some(name) = args.get(i + 1) {
-                    cmd_name = Some(name.clone());
-                    i += 1;
-                }
+            "--" => break args.next(),
+            name if name.starts_with('-') && name.len() > 1 => {
+                bail!("unknown option `{name}`")
             }
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                bail!("unknown option `{arg}`")
-            }
-            _ => cmd_name = Some(arg.clone()),
+            _ => break Some(arg),
         }
-
-        i += 1;
-    }
+    };
 
     // A leading `--` in the command args is a separator, not an argument.
-    if cmd_args.first().map(String::as_str) == Some("--") {
-        cmd_args.remove(0);
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == "--") {
+        args.next();
     }
 
     let conf = config::get(auto_detect)?;
     match cmd_name {
-        None => exit(handle::list(&conf)),
-        Some(name) => exit(handle::run(&name, &cmd_args, &conf, &opts)),
+        None => Ok(handle::list(&conf)),
+        Some(name) => {
+            let name = name.to_str().context("task names must be Unicode")?;
+            let cmd_args: Vec<_> = args.collect();
+            Ok(handle::run(name, &cmd_args, &conf, &opts))
+        }
     }
 }

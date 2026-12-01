@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -79,9 +80,18 @@ impl Fixture {
     }
 
     fn run(&self, bin: &str, args: &[&str]) -> Output {
+        self.run_in(bin, args.iter().map(OsString::from), self.project.path())
+    }
+
+    fn run_in(
+        &self,
+        bin: &str,
+        args: impl IntoIterator<Item = OsString>,
+        cwd: &Path,
+    ) -> Output {
         let mut cmd = Command::new(bin);
         cmd.args(args)
-            .current_dir(self.project.path())
+            .current_dir(cwd)
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path());
 
@@ -162,11 +172,219 @@ fn command_entry(name: &str, command: &str) -> String {
 }
 
 fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .replace("\r\n", "\n")
 }
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+#[test]
+fn direct_tasks_preserve_arguments_and_execution_settings() {
+    let fixture = Fixture::new("direct-tasks");
+    let work = fixture.project.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let probe_name = format!("argv-probe{}", env::consts::EXE_SUFFIX);
+    let build =
+        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/argv_probe.rs"),
+            )
+            .arg("-o")
+            .arg(work.join(&probe_name))
+            .output()
+            .unwrap();
+    assert!(build.status.success(), "{}", stderr(&build));
+    fs::write(fixture.project.path().join("input.txt"), "test").unwrap();
+    fixture.write_project_config(&format!(
+        r#"
+[prepare]
+cmd = ["./{probe_name}"]
+cwd = "work"
+env = {{ PROBE_STEP = "prepare", PROBE_STATUS = "0" }}
+
+[forward]
+cmd = ["./{probe_name}", "head", "{{{{args}}}}", "tail"]
+cwd = "work"
+env = {{ PROBE_STEP = "forward", PROBE_STATUS = "23" }}
+deps = ["prepare"]
+
+[cached]
+cmd = ["./{probe_name}"]
+cwd = "work"
+env = {{ PROBE_STEP = "cached", PROBE_STATUS = "0" }}
+cache = true
+inputs = ["input.txt"]
+"#
+    ));
+
+    let args = ["a b", "%PROBE_STEP%", "a\"b", "&|<>", "", "trailing\\"];
+    let mut cli = vec![OsString::from("forward"), OsString::from("--")];
+    cli.extend(args.iter().map(OsString::from));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        cli.push(OsString::from_vec(vec![b'a', 0xff]));
+    }
+
+    let output = fixture.run_in(
+        env!("CARGO_BIN_EXE_x"),
+        cli.clone(),
+        fixture.project.path(),
+    );
+    assert_eq!(output.status.code(), Some(23), "{}", stderr(&output));
+    let mut expected = vec![
+        "prepare".into(),
+        "work".into(),
+        "forward".into(),
+        "work".into(),
+        "\"head\"".into(),
+    ];
+    expected.extend(cli[2..].iter().map(|arg| format!("{arg:?}")));
+    expected.push("\"tail\"".into());
+    assert_eq!(stdout(&output), expected.join("\n"));
+
+    let dry_run = fixture.x(&["--dry-run", "forward", "with space"]);
+    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
+    assert!(stdout(&dry_run).contains("\"head\", \"with space\", \"tail\""));
+    assert!(stdout(&fixture.x(&["--show", "forward"])).contains("{{args}}"));
+    assert!(stdout(&fixture.x(&["--list"])).contains("forward"));
+
+    let first = fixture.x(&["cached", "a b"]);
+    let second = fixture.x(&["cached", "a b"]);
+    let different = fixture.x(&["cached", "a", "b"]);
+    assert!(
+        first.status.success()
+            && second.status.success()
+            && different.status.success()
+    );
+    assert_eq!(stdout(&first), "cached\nwork\n\"a b\"");
+    assert!(stdout(&second).is_empty());
+    assert!(stderr(&second).contains("(cached)"));
+    assert_eq!(stdout(&different), "cached\nwork\n\"a\"\n\"b\"");
+}
+
+#[test]
+fn sequence_rejects_arguments_before_running_dependencies() {
+    let fixture = Fixture::new("sequence-arguments");
+    let mut config =
+        command_entry("prepare", &print_command("unexpected preparation"));
+    config
+        .push_str("\n[sequence]\nseq = [\"prepare\"]\ndeps = [\"prepare\"]\n");
+    fixture.write_project_config(&config);
+
+    let output = fixture.x(&["sequence", "extra"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("is a sequence"));
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn workspace_tasks_are_visible_from_a_member_directory() {
+    let fixture = Fixture::new("workspace-config");
+    let root = fixture.project.path();
+    let member = root.join("member");
+    let nested = member.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("lib.rs"), "").unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+[package.metadata.x]
+shared = "package task"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["member"]
+resolver = "2"
+[workspace.metadata.x]
+shared = "workspace task"
+from_manifest = "workspace metadata"
+"#,
+    )
+    .unwrap();
+    fixture.write_project_config(&format!(
+        "shared = \"root task\"\n[roots]\ncmd = {}\ncwd = \".\"\n",
+        toml_string(&print_command("root task")),
+    ));
+    fs::write(member.join("x.toml"), "shared = \"member task\"\n").unwrap();
+
+    let run = |args: &[&str]| {
+        fixture.run_in(
+            env!("CARGO_BIN_EXE_x"),
+            args.iter().map(OsString::from),
+            &nested,
+        )
+    };
+    assert_eq!(stdout(&run(&["--dry-run", "shared"])), "package task");
+    assert_eq!(
+        stdout(&run(&["--dry-run", "from_manifest"])),
+        "workspace metadata"
+    );
+    assert_eq!(stdout(&run(&["roots"])), "root task");
+}
+
+#[test]
+fn root_package_metadata_is_inherited_by_workspace_members() {
+    let fixture = Fixture::new("workspace-root-package-metadata");
+    let member = fixture.project.path().join("member");
+    let nested = member.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("lib.rs"), "").unwrap();
+
+    fixture.write_project_config("root-wins = \"root file\"\n");
+    fixture.write_manifest(&format!(
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n\n\
+         [workspace.metadata.x]\nroot-wins = \"workspace metadata\"\n\n\
+         [package.metadata.x]\n{}\
+         root-wins = \"root package\"\nmember-wins = \"root package\"\n\
+         package-wins = \"root package\"\n",
+        command_entry("root-legacy", &print_command("from root package")),
+    ));
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.x]\npackage-wins = \"member package\"\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("x.toml"),
+        "member-wins = \"member file\"\npackage-wins = \"member file\"\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        fixture.run_in(
+            env!("CARGO_BIN_EXE_x"),
+            args.iter().map(OsString::from),
+            &nested,
+        )
+    };
+    let output = run(&["--quiet", "root-legacy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from root package");
+    assert_eq!(
+        stdout(&fixture.x(&["--dry-run", "root-wins"])),
+        "root package"
+    );
+    for (task, expected) in [
+        ("root-wins", "root package"),
+        ("member-wins", "member file"),
+        ("package-wins", "member package"),
+    ] {
+        assert_eq!(stdout(&run(&["--dry-run", task])), expected);
+    }
 }
 
 #[test]
@@ -351,6 +569,236 @@ fn alias_runs_target_command() {
 
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "via-alias");
+}
+
+#[test]
+fn standalone_config_works_without_cargo() {
+    let fixture = Fixture::new("standalone");
+    fs::remove_file(fixture.project.path().join("Cargo.toml")).unwrap();
+    let no_cargo = TempDir::new("without-cargo");
+    let child = fixture.project.path().join("child");
+    fs::create_dir(&child).unwrap();
+    let executable = env!("CARGO_BIN_EXE_x");
+    fixture.write_home_config("from-home = [\"report\"]\n");
+    fixture.write_project_config(&format!(
+        "[report]\ncmd = [{}, \"--version\"]\n",
+        toml_string(executable),
+    ));
+
+    let run_standalone = |cargo_env: Option<&Path>| {
+        let mut command = Command::new(executable);
+        command
+            .args(["from-home"])
+            .current_dir(&child)
+            .env("HOME", fixture.home.path())
+            .env("USERPROFILE", fixture.home.path())
+            .env("PATH", no_cargo.path());
+        match cargo_env {
+            Some(path) => {
+                command.env("CARGO", path);
+            }
+            None => {
+                command.env_remove("CARGO");
+            }
+        }
+        command.output().unwrap()
+    };
+
+    let output = run_standalone(None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!("cargo-x {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    fs::write(
+        child.join("Cargo.toml"),
+        format!(
+            "[package.metadata.x.report]\ncmd = [{}, \"--help\"]\n",
+            toml_string(executable),
+        ),
+    )
+    .unwrap();
+    let output = run_standalone(None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("cargo-x — run project-defined commands"));
+
+    for bad_cargo in [Path::new(""), &no_cargo.path().join("missing")] {
+        let output = run_standalone(Some(bad_cargo));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("failed to run cargo locate-project"));
+    }
+}
+
+#[test]
+fn explicit_x_and_alias_tasks_work_with_both_launchers() {
+    let fixture = Fixture::new("explicit-task-names");
+    fixture.write_project_config(&format!(
+        "{}{}",
+        command_entry("x", &print_command("x-task")),
+        command_entry("alias", &print_command("alias-task")),
+    ));
+
+    let listed = fixture.cargo_x(&["x"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("available commands:"));
+
+    for output in [
+        fixture.x(&["x"]),
+        fixture.cargo_x(&["x", "x"]),
+        fixture.cargo_x(&["--", "x"]),
+    ] {
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "x-task");
+    }
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "alias-task");
+
+    // Verify real `cargo x`, `cargo x x`, and `cargo x alias` subcommand dispatch.
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_cargo-x")).parent().unwrap();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    let joined_path = env::join_paths(paths).unwrap();
+    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let run_real_cargo = |args: &[&str]| {
+        Command::new(&cargo_bin)
+            .args(args)
+            .current_dir(fixture.project.path())
+            .env("HOME", fixture.home.path())
+            .env("USERPROFILE", fixture.home.path())
+            .env("CARGO_HOME", fixture.home.path().join(".cargo-home"))
+            .env("PATH", &joined_path)
+            .output()
+            .unwrap()
+    };
+
+    let real_list = run_real_cargo(&["x"]);
+    assert!(real_list.status.success(), "{}", stderr(&real_list));
+    assert!(stdout(&real_list).contains("available commands:"));
+    assert_eq!(stdout(&run_real_cargo(&["x", "x"])), "x-task");
+    assert_eq!(stdout(&run_real_cargo(&["x", "alias"])), "alias-task");
+
+    fixture.write_project_config(&format!(
+        "alias = [\"x\"]\n\n[x]\ncmd = {}\n",
+        toml_string(&print_command("x-detailed")),
+    ));
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "x-detailed");
+}
+
+#[test]
+fn task_and_alias_names_follow_config_source_precedence() {
+    let fixture = Fixture::new("alias-precedence");
+    fixture.write_home_config(&format!(
+        "{}[alias]\nlocal-task = \"home-task\"\n",
+        command_entry("home-task", &print_command("home")),
+    ));
+    fixture.write_project_config(&format!(
+        "{}{}{}{}[alias]\nhome-task = \"local-task\"\na = \"local-task\"\nz = \"local-task\"\nshadow = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+        command_entry("a", &print_command("same-source-task")),
+        command_entry("z", &print_command("same-source-task")),
+        command_entry("manifest-task", &print_command("shadowed-task")),
+    ));
+    fixture.write_manifest(&format!(
+        "[package.metadata.x]\n{}[package.metadata.x.alias]\nmanifest-task = \"local-task\"\n",
+        command_entry("shadow", &print_command("manifest")),
+    ));
+
+    for (task, expected) in [
+        ("local-task", "project"),
+        ("home-task", "project"),
+        ("manifest-task", "project"),
+        ("a", "project"),
+        ("z", "project"),
+        ("shadow", "manifest"),
+    ] {
+        let output = fixture.x(&[task]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), expected, "task {task}");
+    }
+
+    let output = fixture.x(&["--no-auto", "--comp-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let names = stdout(&output);
+    for name in [
+        "a",
+        "z",
+        "home-task",
+        "local-task",
+        "manifest-task",
+        "shadow",
+    ] {
+        assert_eq!(names.lines().filter(|line| *line == name).count(), 1);
+    }
+
+    // String `alias` in ~/.x.toml survives a project `[alias]` table unless
+    // that table defines its own `alias` shortcut.
+    fixture.write_home_config(&command_entry(
+        "alias",
+        &print_command("home-alias-task"),
+    ));
+    fixture.write_project_config(&format!(
+        "{}[alias]\nt = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+    ));
+    fixture.write_manifest("");
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "home-alias-task");
+
+    fixture.write_project_config(&format!(
+        "{}[alias]\nalias = \"local-task\"\n",
+        command_entry("local-task", &print_command("project")),
+    ));
+    let output = fixture.x(&["alias"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "project");
+}
+
+#[test]
+fn readme_quick_start_examples_expand_cleanly() {
+    let fixture = Fixture::new("readme-quickstart");
+    fixture.write_project_config(
+        r#"lint = "cargo clippy --workspace --all-targets -- -D warnings"
+ci = ["lint", "test"]
+
+[test]
+cmd = "cargo test --workspace {{args}}"
+desc = "Run workspace tests"
+cwd = "."
+"#,
+    );
+
+    let show = fixture.cargo_x(&["--show", "test"]);
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(stdout(&show).contains("cargo test --workspace {{args}}"));
+
+    let dry_run = fixture.cargo_x(&["--dry-run", "test", "--", "--lib"]);
+    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
+    assert_eq!(stdout(&dry_run), "cargo test --workspace --lib");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_script_receives_all_caller_arguments() {
+    let fixture = Fixture::new("bash-task");
+    fixture.write_project_config(
+        r#"[bash-task]
+cmd = ["bash", "-c", "set -u; items=(\"$@\"); for item in \"$@\"; do printf '<%s>\\n' \"$item\"; done; exit $(( ${#items[@]} == 0 ? 0 : 0 ))", "bash-task", "{{args}}"]
+"#,
+    );
+    let empty = fixture.x(&["bash-task"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert!(stdout(&empty).is_empty());
+
+    let output = fixture.x(&["bash-task", "--", "two words", ""]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "<two words>\n<>");
 }
 
 #[test]
@@ -678,7 +1126,7 @@ fn deps_run_in_parallel_and_gate_the_command() {
         "{}{}{}",
         command_entry("a", &append_command("out_a.txt", "a")),
         command_entry("b", &append_command("out_b.txt", "b")),
-        &format!(
+        format_args!(
             "[main]\ncmd = {}\ndeps = [\"a\", \"b\"]\n",
             toml_string(&append_command("out_main.txt", "main")),
         ),
@@ -698,7 +1146,7 @@ fn failing_dep_prevents_the_command() {
     fixture.write_project_config(&format!(
         "{}{}",
         command_entry("bad", &exit_command(5)),
-        &format!(
+        format_args!(
             "[main]\ncmd = {}\ndeps = [\"bad\"]\n",
             toml_string(&append_command("out.txt", "main")),
         ),
@@ -715,11 +1163,11 @@ fn dependency_cycle_is_detected() {
     let fixture = Fixture::new("deps-cycle");
     fixture.write_project_config(&format!(
         "{}{}",
-        &format!(
+        format_args!(
             "[a]\ncmd = {}\ndeps = [\"b\"]\n",
             toml_string(&print_command("a")),
         ),
-        &format!(
+        format_args!(
             "[b]\ncmd = {}\ndeps = [\"a\"]\n",
             toml_string(&print_command("b")),
         ),

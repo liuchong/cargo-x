@@ -1,15 +1,15 @@
 [package]
 name = "cargo-x"
-version = "0.4.1"
+version = "0.4.2"
 authors = ["Liu Chong <mail@liuchong.dev>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/liuchong/cargo-x"
-homepage = "https://github.com/liuchong/cargo-x"
 description = """
 A lightweight cargo subcommand to run project-defined commands.
 """
 keywords = ["x", "exec", "execute", "cmd", "command"]
 edition = "2021"
+exclude = [".github/", ".x-cache/"]
 
 [package.metadata.x]
 lint = "cargo clippy --verbose --workspace --all-targets --all-features --release -- -D warnings"

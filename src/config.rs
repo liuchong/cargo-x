@@ -1,3 +1,4 @@
+use super::meta::{self, Location};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -5,17 +6,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Keys that cannot be used as command or alias names.
-const RESERVED_KEYS: [&str; 2] = ["x", "alias"];
-
-pub(crate) fn is_reserved(key: &str) -> bool {
-    RESERVED_KEYS.contains(&key)
-}
+pub(crate) const ARGS_PLACEHOLDER: &str = "{{args}}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandKind {
     /// A single shell command template.
     Shell(String),
+    /// A program and its literal argument templates.
+    Exec { program: String, args: Vec<String> },
     /// A sequence of other command names, run in order, stop on failure.
     Seq(Vec<String>),
 }
@@ -70,9 +68,16 @@ enum RawDef {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCommand {
+    Shell(String),
+    Exec(Vec<String>),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDetailed {
-    cmd: Option<String>,
+    cmd: Option<RawCommand>,
     seq: Option<Vec<String>>,
     desc: Option<String>,
     env: Option<BTreeMap<String, String>>,
@@ -86,6 +91,7 @@ struct RawDetailed {
 #[derive(Deserialize)]
 struct Cargo {
     package: Option<Package>,
+    workspace: Option<Package>,
 }
 
 #[derive(Deserialize)]
@@ -103,45 +109,71 @@ fn read_file(path: &Path) -> Result<String> {
         .with_context(|| format!("failed to read {}", path.display()))
 }
 
-fn check_reserved(key: &str, source: &str) -> Result<()> {
-    if is_reserved(key) {
-        bail!("command key `{key}` is reserved ({source})");
-    }
-    Ok(())
+fn parse_detailed(d: RawDetailed, key: &str, source: &str) -> Result<Command> {
+    let kind = match (d.cmd, d.seq) {
+        (Some(RawCommand::Shell(cmd)), None) => CommandKind::Shell(cmd),
+        (Some(RawCommand::Exec(argv)), None) => {
+            let mut argv = argv.into_iter();
+            let program = argv
+                .next()
+                .filter(|program| !program.is_empty() && !program.contains(ARGS_PLACEHOLDER))
+                .with_context(|| format!("command `{key}` in {source} needs a literal program as the first `cmd` array item"))?;
+            let args: Vec<_> = argv.collect();
+            if args.iter().any(|arg| {
+                arg.contains(ARGS_PLACEHOLDER) && arg != ARGS_PLACEHOLDER
+            }) {
+                bail!("command `{key}` in {source} requires `{ARGS_PLACEHOLDER}` to occupy a whole `cmd` array item");
+            }
+            CommandKind::Exec { program, args }
+        }
+        (None, Some(seq)) => {
+            if seq.is_empty() {
+                bail!("command `{key}` in {source} is an empty sequence");
+            }
+            CommandKind::Seq(seq)
+        }
+        _ => bail!(
+            "command `{key}` in {source} needs exactly one of `cmd` or `seq`"
+        ),
+    };
+    Ok(Command {
+        kind,
+        desc: d.desc,
+        env: d.env.unwrap_or_default(),
+        cwd: d.cwd,
+        confirm: d.confirm.unwrap_or(false),
+        deps: d.deps.unwrap_or_default(),
+        cache: d.cache.unwrap_or(false),
+        inputs: d.inputs,
+        source: source.to_string(),
+        base_dir: None,
+    })
 }
 
 fn parse_table(
-    table: toml::value::Table,
+    mut table: toml::value::Table,
     source: &str,
     base_dir: Option<PathBuf>,
     conf: &mut Xconf,
 ) -> Result<()> {
-    for (key, value) in table {
-        if key == "alias" {
-            let aliases: BTreeMap<String, String> =
-                value.try_into().with_context(|| {
-                    format!("invalid [alias] table in {source}")
-                })?;
-            for (name, target) in aliases {
-                check_reserved(&name, source)?;
-                conf.aliases.insert(
-                    name,
-                    Alias {
-                        target,
-                        source: source.to_string(),
-                    },
-                );
-            }
-            continue;
+    // A table at this key defines shortcuts. A string or sequence defines a task.
+    let aliases = match table.remove("alias") {
+        Some(value @ toml::Value::Table(_)) => value
+            .try_into()
+            .with_context(|| format!("invalid [alias] table in {source}"))?,
+        Some(task) => {
+            table.insert("alias".into(), task);
+            BTreeMap::new()
         }
+        None => BTreeMap::new(),
+    };
 
-        check_reserved(&key, source)?;
-
+    for (key, value) in table {
         let raw: RawDef = value
             .try_into()
             .with_context(|| format!("invalid command `{key}` in {source}"))?;
 
-        let command = match raw {
+        let mut command = match raw {
             RawDef::Simple(cmd) => Command {
                 kind: CommandKind::Shell(cmd),
                 desc: None,
@@ -152,7 +184,7 @@ fn parse_table(
                 cache: false,
                 inputs: None,
                 source: source.to_string(),
-                base_dir: base_dir.clone(),
+                base_dir: None,
             },
             RawDef::Seq(seq) => {
                 if seq.is_empty() {
@@ -168,38 +200,26 @@ fn parse_table(
                     cache: false,
                     inputs: None,
                     source: source.to_string(),
-                    base_dir: base_dir.clone(),
+                    base_dir: None,
                 }
             }
-            RawDef::Detailed(d) => {
-                let kind = match (d.cmd, d.seq) {
-                    (Some(cmd), None) => CommandKind::Shell(cmd),
-                    (None, Some(seq)) => {
-                        if seq.is_empty() {
-                            bail!("command `{key}` in {source} is an empty sequence");
-                        }
-                        CommandKind::Seq(seq)
-                    }
-                    _ => bail!(
-                        "command `{key}` in {source} needs exactly one of `cmd` or `seq`"
-                    ),
-                };
-                Command {
-                    kind,
-                    desc: d.desc,
-                    env: d.env.unwrap_or_default(),
-                    cwd: d.cwd,
-                    confirm: d.confirm.unwrap_or(false),
-                    deps: d.deps.unwrap_or_default(),
-                    cache: d.cache.unwrap_or(false),
-                    inputs: d.inputs,
-                    source: source.to_string(),
-                    base_dir: base_dir.clone(),
-                }
-            }
+            RawDef::Detailed(d) => parse_detailed(d, &key, source)?,
         };
 
+        command.base_dir.clone_from(&base_dir);
+        conf.aliases.remove(&key);
         conf.commands.insert(key, command);
+    }
+    // Apply shortcuts last so they win within a single source as well.
+    for (name, target) in aliases {
+        conf.commands.remove(&name);
+        conf.aliases.insert(
+            name,
+            Alias {
+                target,
+                source: source.to_string(),
+            },
+        );
     }
     Ok(())
 }
@@ -215,7 +235,11 @@ fn load_x_file(path: &Path, source: &str, conf: &mut Xconf) -> Result<()> {
     parse_table(table, source, path.parent().map(Path::to_path_buf), conf)
 }
 
-fn load_cargo_metadata(root: &Path, conf: &mut Xconf) -> Result<()> {
+fn load_cargo_metadata(
+    root: &Path,
+    workspace: bool,
+    conf: &mut Xconf,
+) -> Result<()> {
     let path = root.join("Cargo.toml");
     if !path.exists() {
         return Ok(());
@@ -224,18 +248,17 @@ fn load_cargo_metadata(root: &Path, conf: &mut Xconf) -> Result<()> {
     let cargo_toml: Cargo = toml::from_str(&read_file(&path)?)
         .with_context(|| format!("failed to parse {}", path.display()))?;
 
-    let table = cargo_toml
-        .package
+    let (section, source) = if workspace {
+        (cargo_toml.workspace, "Cargo.toml [workspace.metadata.x]")
+    } else {
+        (cargo_toml.package, "Cargo.toml [package.metadata.x]")
+    };
+    let table = section
         .and_then(|package| package.metadata)
         .and_then(|metadata| metadata.x);
 
     if let Some(table) = table {
-        parse_table(
-            table,
-            "Cargo.toml [package.metadata.x]",
-            Some(root.to_path_buf()),
-            conf,
-        )?;
+        parse_table(table, source, Some(root.to_path_buf()), conf)?;
     }
 
     Ok(())
@@ -264,17 +287,39 @@ fn get_from(home_dir: Option<&Path>, root: Option<&Path>) -> Result<Xconf> {
 ///
 /// 0. auto-detected commands (when `auto_detect` is on)
 /// 1. `~/.x.toml`
-/// 2. `x.toml` next to the current package `Cargo.toml`
-/// 3. `x.toml` files found walking up from the cwd (nearest wins)
-/// 4. `[package.metadata.x]` in the current package `Cargo.toml`
+/// 2. `[workspace.metadata.x]` in the workspace manifest
+/// 3. workspace root `x.toml` and root package metadata (when in a member)
+/// 4. other `x.toml` files up to the cwd (nearest wins)
+/// 5. `[package.metadata.x]` in the current package manifest (or the
+///    current directory's manifest when Cargo is unavailable)
 pub fn get(auto_detect: bool) -> Result<Xconf> {
+    #[cfg(not(windows))]
     let home_dir = dirs::home_dir();
-    let root = super::meta::root()?;
+    #[cfg(windows)]
+    let home_dir = env::var_os("USERPROFILE")
+        .filter(|profile| !profile.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let location = meta::root(false)?;
+    let root = match &location {
+        Location::Found(root) => Some(root.as_path()),
+        _ => None,
+    };
+    let workspace = match root {
+        Some(root) => Some(match meta::root(true)? {
+            Location::Found(workspace) => workspace,
+            _ => root.to_path_buf(),
+        }),
+        None => None,
+    };
+    let workspace_canon = workspace
+        .as_deref()
+        .and_then(|dir| fs::canonicalize(dir).ok());
     let cwd = env::current_dir().ok();
 
     // Layer 0: zero-config detection
     let mut conf = match (auto_detect, &cwd) {
-        (true, Some(cwd)) => super::detect::detect(root.as_deref(), cwd),
+        (true, Some(cwd)) => super::detect::detect(root, cwd),
         _ => Xconf::default(),
     };
 
@@ -282,19 +327,32 @@ pub fn get(auto_detect: bool) -> Result<Xconf> {
         load_x_file(&home_dir.join(".x.toml"), "~/.x.toml", &mut conf)?;
     }
 
-    if let Some(root) = &root {
-        let x_path = root.join("x.toml");
-        load_x_file(&x_path, &x_path.display().to_string(), &mut conf)?;
+    if let Some(workspace) = &workspace {
+        load_cargo_metadata(workspace, true, &mut conf)?;
+        let path = workspace.join("x.toml");
+        load_x_file(&path, &path.display().to_string(), &mut conf)?;
+        let same_package = root == Some(workspace.as_path())
+            || workspace_canon.as_ref().is_some_and(|canonical| {
+                root.and_then(|dir| fs::canonicalize(dir).ok()).as_ref()
+                    == Some(canonical)
+            });
+        if !same_package {
+            load_cargo_metadata(workspace, false, &mut conf)?;
+        }
     }
 
-    // Walk up from the cwd, collecting x.toml files below the project root
+    // Walk up from the cwd, collecting x.toml files below the workspace root
     // (or all the way up when outside a cargo project). Nearest file wins.
     if let Some(cwd) = &cwd {
         let mut chain: Vec<PathBuf> = Vec::new();
         let mut dir = Some(cwd.as_path());
         while let Some(d) = dir {
-            if root.as_deref() == Some(d) {
-                break; // root x.toml already loaded above
+            let at_workspace = workspace.as_deref() == Some(d)
+                || workspace_canon.as_deref().is_some_and(|ws| {
+                    fs::canonicalize(d).ok().as_deref() == Some(ws)
+                });
+            if at_workspace {
+                break; // workspace x.toml already loaded above
             }
             let candidate = d.join("x.toml");
             if candidate.exists() {
@@ -307,8 +365,12 @@ pub fn get(auto_detect: bool) -> Result<Xconf> {
         }
     }
 
-    if let Some(root) = &root {
-        load_cargo_metadata(root, &mut conf)?;
+    let package = match location {
+        Location::CargoUnavailable => cwd.as_deref(),
+        _ => root,
+    };
+    if let Some(package) = package {
+        load_cargo_metadata(package, false, &mut conf)?;
     }
 
     Ok(conf)
@@ -333,7 +395,26 @@ mod tests {
     fn shell(cmd: &Command) -> Option<&str> {
         match &cmd.kind {
             CommandKind::Shell(cmd) => Some(cmd),
-            CommandKind::Seq(_) => None,
+            CommandKind::Exec { .. } | CommandKind::Seq(_) => None,
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_array_commands() {
+        for (array, expected) in [
+            ("[]", "literal program"),
+            (r#"[""]"#, "literal program"),
+            (r#"["{{args}}"]"#, "literal program"),
+            (
+                r#"["cargo", "--option={{args}}"]"#,
+                "whole `cmd` array item",
+            ),
+        ] {
+            let table =
+                toml::from_str(&format!("[task]\ncmd = {array}")).unwrap();
+            let error = parse_table(table, "test", None, &mut Xconf::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
@@ -355,7 +436,7 @@ mod tests {
 
         // project metadata is loaded after x.toml in `get`, simulate here
         let mut conf = get_from(Some(&home), Some(&root)).unwrap();
-        load_cargo_metadata(&root, &mut conf).unwrap();
+        load_cargo_metadata(&root, false, &mut conf).unwrap();
 
         assert_eq!(conf.commands.get("shared").and_then(shell), Some("cargo"));
         assert_eq!(conf.commands.get("home").and_then(shell), Some("yes"));
@@ -364,19 +445,6 @@ mod tests {
 
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn rejects_reserved_x_command() {
-        let home = temp_dir("reserved");
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join(".x.toml"), "x = \"cargo test\"\n").unwrap();
-
-        let err = get_from(Some(&home), None).unwrap_err();
-
-        assert!(err.to_string().contains("command key `x` is reserved"));
-
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -440,6 +508,99 @@ mod tests {
         assert!(err.to_string().contains("exactly one of `cmd` or `seq`"));
 
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn parses_x_and_non_table_alias_tasks_and_enforces_precedence() {
+        let home = temp_dir("alias-compat-home");
+        let root = temp_dir("alias-compat-root");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        // Case 1: home `x` and `alias` string tasks survive `[alias]` in root,
+        // while same-source `[alias]` wins over `a`/`z` and cross-source `from_home`
+        // alias overrides home `from_home` command, and root `taken_by_cmd`
+        // command overrides home `taken_by_cmd` alias.
+        fs::write(
+            home.join(".x.toml"),
+            "x = \"echo home-x\"\nalias = \"echo home-alias\"\nfrom_home = \"echo h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "taken_by_cmd = \"echo root-cmd\"\na = \"echo a\"\nz = \"echo z\"\n\n[alias]\nt = \"taken_by_cmd\"\na = \"taken_by_cmd\"\nz = \"taken_by_cmd\"\nfrom_home = \"taken_by_cmd\"\n",
+        )
+        .unwrap();
+
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert_eq!(conf.commands.get("x").and_then(shell), Some("echo home-x"));
+        assert_eq!(
+            conf.commands.get("alias").and_then(shell),
+            Some("echo home-alias")
+        );
+        assert_eq!(
+            conf.commands.get("taken_by_cmd").and_then(shell),
+            Some("echo root-cmd")
+        );
+        assert!(!conf.aliases.contains_key("taken_by_cmd"));
+        assert!(!conf.commands.contains_key("from_home"));
+        assert_eq!(
+            conf.aliases.get("from_home").map(|a| a.target.as_str()),
+            Some("taken_by_cmd")
+        );
+        for name in ["a", "z"] {
+            assert!(!conf.commands.contains_key(name));
+            assert_eq!(
+                conf.aliases.get(name).map(|a| a.target.as_str()),
+                Some("taken_by_cmd")
+            );
+        }
+
+        // Case 2: higher-precedence non-table `alias` and command override lower aliases.
+        fs::write(
+            home.join(".x.toml"),
+            "from_home = \"echo h\"\n\n[alias]\ntaken_by_cmd = \"from_home\"\nalias = \"from_home\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "taken_by_cmd = \"echo root-cmd\"\nalias = \"echo root-alias\"\n",
+        )
+        .unwrap();
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert_eq!(
+            conf.commands.get("taken_by_cmd").and_then(shell),
+            Some("echo root-cmd")
+        );
+        assert_eq!(
+            conf.commands.get("alias").and_then(shell),
+            Some("echo root-alias")
+        );
+        assert!(!conf.aliases.contains_key("taken_by_cmd"));
+        assert!(!conf.aliases.contains_key("alias"));
+
+        // Case 3: higher-precedence `[alias]` entry named `alias` overrides home `alias` task.
+        fs::write(home.join(".x.toml"), "alias = \"echo home-alias\"\n")
+            .unwrap();
+        fs::write(
+            root.join("x.toml"),
+            "local = \"echo l\"\n\n[alias]\nalias = \"local\"\n",
+        )
+        .unwrap();
+        let conf = get_from(Some(&home), Some(&root)).unwrap();
+        assert!(!conf.commands.contains_key("alias"));
+        assert_eq!(
+            conf.aliases.get("alias").map(|a| a.target.as_str()),
+            Some("local")
+        );
+
+        // Case 4: invalid `[alias]` table still errors clearly.
+        fs::write(root.join("x.toml"), "[alias]\nbad = 123\n").unwrap();
+        let err = get_from(None, Some(&root)).unwrap_err();
+        assert!(err.to_string().contains("invalid [alias] table"), "{err}");
+
+        fs::remove_dir_all(home).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
