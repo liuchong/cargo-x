@@ -172,7 +172,9 @@ fn command_entry(name: &str, command: &str) -> String {
 }
 
 fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .replace("\r\n", "\n")
 }
 
 fn stderr(output: &Output) -> String {

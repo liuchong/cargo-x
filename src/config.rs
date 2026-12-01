@@ -300,7 +300,13 @@ fn get_from(home_dir: Option<&Path>, root: Option<&Path>) -> Result<Xconf> {
 /// 3. `x.toml` files from the workspace root to the cwd (nearest wins)
 /// 4. `[package.metadata.x]` in the current package `Cargo.toml`
 pub fn get(auto_detect: bool) -> Result<Xconf> {
+    #[cfg(not(windows))]
     let home_dir = dirs::home_dir();
+    #[cfg(windows)]
+    let home_dir = env::var_os("USERPROFILE")
+        .filter(|profile| !profile.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
     let root = super::meta::root(false)?;
     let workspace = if root.is_some() {
         super::meta::root(true)?.or_else(|| root.clone())
