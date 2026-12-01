@@ -1,6 +1,6 @@
 # Using cargo-x
 
-`cargo x <task>`, `cargo-x <task>`, and `x <task>` invoke the same runner. Put runner options before the task name. Arguments after the task name go to the task. An optional first `--` separates them from the task name.
+`cargo x <task>`, `cargo-x <task>`, and `x <task>` invoke the same runner. Put runner options before the task name. Arguments after the task name go to the task. The runner consumes an optional first `--` immediately after the task name. To forward a leading `--` to the program itself, put it after that separator. For example, `cargo x test -- -- --nocapture` forwards `--` and `--nocapture` to the configured test command.
 
 ```sh
 cargo x --list
@@ -66,13 +66,7 @@ Later definitions override earlier definitions of the same name.
 
 From any workspace member, you can see tasks defined in the workspace root. A root task with `cwd = "."` runs from the workspace root even when invoked from a member.
 
-| Project file | Automatically offered tasks |
-| --- | --- |
-| `Cargo.toml` | `build`, `test`, `check`, `clippy`, `fmt`, `doc`, `run`, `bench`, `release`, `update` |
-| `package.json` | Scripts using npm, pnpm, yarn, or Bun according to the lockfile |
-| `Makefile` | Targets |
-| `justfile` | Recipes |
-| `Taskfile.yml` or `Taskfile.yaml` | Tasks |
+For Rust projects with a `Cargo.toml`, cargo-x offers `build`, `test`, `check`, `clippy`, `fmt`, `doc`, `run`, `bench`, `release`, and `update`. It also discovers scripts and tasks from the project's existing build files. Use `cargo x --list` to see discovered names and their sources, and `cargo x --show <task>` to inspect the command it will run.
 
 Use `cargo x --no-auto --list` to see only explicitly defined tasks.
 

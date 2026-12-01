@@ -27,8 +27,8 @@ cwd = "."
 
 ```sh
 cargo x --show test
-cargo x --dry-run test -- --nocapture
-cargo x test -- --nocapture
+cargo x --dry-run test -- --lib
+cargo x test -- --lib
 cargo x ci
 ```
 

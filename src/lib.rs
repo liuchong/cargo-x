@@ -61,8 +61,7 @@ CONFIG:
 DETECTION:
     Without any configuration, x still works:
       - cargo projects get build/test/check/clippy/fmt/doc/run/bench/...
-      - package.json scripts are bridged (npm/pnpm/yarn/bun by lockfile)
-      - Makefile, justfile and Taskfile.yml targets become commands
+      - existing project build files can supply tasks (see x --list)
 
     Simple:       test = \"cargo test --workspace\"
     Sequence:     ci = [\"lint\", \"test\"]
