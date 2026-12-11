@@ -8,6 +8,17 @@ Run project tasks with `cargo x` or `x`. Define tasks in one `x.toml`, or discov
 
 ## Quick start
 
+If a repository [pins `cargo-x` in its Cargo workspace](docs/usage.md#pin-cargo-x-in-a-cargo-workspace), run `cargo x --list` directly without installing anything globally.
+
+To install a global runner that coexists cleanly with pinned `[alias] x` repositories (avoiding Cargo's external-subcommand shadowing conflict in [Cargo #10049](https://github.com/rust-lang/cargo/issues/10049)), install only the standalone `x` binary:
+
+```sh
+cargo install cargo-x --locked --bin x
+x --list
+```
+
+If you do not use workspace `[alias] x` and want global `cargo x` as well, install the full crate:
+
 ```sh
 cargo install cargo-x --locked
 cargo x --list

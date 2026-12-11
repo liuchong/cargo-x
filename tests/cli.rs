@@ -1263,3 +1263,272 @@ fn watch_reruns_on_file_change() {
         "expected at least 2 runs, got: {out}"
     );
 }
+
+#[test]
+fn config_parse_error_shows_underlying_cause() {
+    let fixture = Fixture::new("error-cause");
+    fixture.write_project_config("[alias]\nbad = 123\n");
+
+    for output in [fixture.x(&["--list"]), fixture.cargo_x(&["--list"])] {
+        assert_eq!(output.status.code(), Some(1));
+        let err = stderr(&output);
+        assert!(err.contains("invalid [alias] table"), "stderr: {err}");
+        assert!(err.contains("invalid type"), "stderr: {err}");
+    }
+}
+
+#[test]
+fn list_and_show_accept_no_auto_after_mode_flag() {
+    let fixture = Fixture::new("mode-flag-order");
+    fixture
+        .write_project_config(&command_entry("custom", &print_command("ok")));
+
+    let list = fixture.x(&["--list", "--no-auto"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let listed = stdout(&list);
+    assert!(listed.contains("custom"), "stdout: {listed}");
+    assert!(!listed.contains("auto: cargo"), "stdout: {listed}");
+
+    let show = fixture.x(&["--show", "test", "--no-auto"]);
+    assert_eq!(show.status.code(), Some(1));
+    assert!(stderr(&show).contains("no such command <test>"));
+
+    let conflict = fixture.x(&["--list", "--show", "custom"]);
+    assert_eq!(conflict.status.code(), Some(1));
+
+    let extra = fixture.x(&["--list", "extra"]);
+    assert_eq!(extra.status.code(), Some(1));
+}
+
+#[test]
+fn quiet_cached_command_suppresses_status_line() {
+    let fixture = Fixture::new("quiet-cache");
+    fixture.write_project_config(&format!(
+        "[c]\ncmd = {}\ncache = true\ninputs = [\"src\"]\n",
+        toml_string(&append_command("out.txt", "ran")),
+    ));
+
+    let first = fixture.x(&["-q", "c"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let second = fixture.x(&["-q", "c"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(stdout(&second).is_empty(), "stdout: {}", stdout(&second));
+    assert!(stderr(&second).is_empty(), "stderr: {}", stderr(&second));
+}
+
+#[test]
+fn watch_fails_fast_for_missing_command_and_sequence_args() {
+    let fixture = Fixture::new("watch-fail-fast");
+    fixture.write_project_config(&format!(
+        "{}ci = [\"a\"]\n",
+        command_entry("a", &print_command("a")),
+    ));
+
+    let missing = fixture.x(&["-w", "missing"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("no such command <missing>"));
+
+    let seq_args = fixture.x(&["-w", "ci", "extra"]);
+    assert_eq!(seq_args.status.code(), Some(1));
+    assert!(stderr(&seq_args).contains("is a sequence"));
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_respects_configured_inputs() {
+    use std::process::Stdio as WatchStdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new("watch-inputs");
+    let watched = fixture.project.path().join("watched");
+    fs::create_dir(&watched).unwrap();
+    fs::write(watched.join("in.txt"), "one\n").unwrap();
+    fixture.write_project_config(&format!(
+        "[tick]\ncmd = {}\ninputs = [\"watched\"]\n",
+        toml_string(&append_command("out.txt", "tick")),
+    ));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_x"))
+        .args(["-w", "-q", "tick"])
+        .current_dir(fixture.project.path())
+        .env("HOME", fixture.home.path())
+        .env("USERPROFILE", fixture.home.path())
+        .stdin(WatchStdio::null())
+        .stdout(WatchStdio::null())
+        .stderr(WatchStdio::null())
+        .spawn()
+        .unwrap();
+
+    let out_file = fixture.project.path().join("out.txt");
+    let wait_for_lines = |target: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&out_file) {
+                if text.lines().count() >= target {
+                    return text.lines().count();
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        fs::read_to_string(&out_file)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+
+    assert_eq!(wait_for_lines(1), 1, "initial watch run did not complete");
+
+    fs::write(fixture.project.path().join("ignored.txt"), "nope\n").unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    let count_after_ignored = fs::read_to_string(&out_file)
+        .map(|text| text.lines().count())
+        .unwrap_or(0);
+    assert_eq!(
+        count_after_ignored, 1,
+        "unrelated file outside `inputs` triggered watch"
+    );
+
+    fs::write(watched.join("in.txt"), "two-changed\n").unwrap();
+    let count_after_watched = wait_for_lines(2);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        count_after_watched >= 2,
+        "expected re-run after changing `inputs`, got {count_after_watched}"
+    );
+}
+
+#[test]
+fn workspace_alias_coexists_with_standalone_x_without_shadowing_warning() {
+    let temp = TempDir::new("alias-coexist");
+    let home = TempDir::new("alias-coexist-home");
+    let root = temp.path().join("repo");
+    let launcher_dir = root.join("project-commands/src");
+    let cargo_cfg = root.join(".cargo");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&launcher_dir).unwrap();
+    fs::create_dir_all(&cargo_cfg).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"project-commands\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("project-commands/Cargo.toml"),
+        "[package]\nname = \"project-commands\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        launcher_dir.join("main.rs"),
+        "fn main() {\n\
+         let x = std::env::var_os(\"X_TEST_BIN\").expect(\"X_TEST_BIN\");\n\
+         let st = std::process::Command::new(x)\n\
+             .args(std::env::args_os().skip(1))\n\
+             .status()\n\
+             .expect(\"launch x\");\n\
+         std::process::exit(st.code().unwrap_or(1));\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        cargo_cfg.join("config.toml"),
+        "[alias]\nx = [\"run\", \"--quiet\", \"--offline\", \"--package\", \"project-commands\", \"--\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("x.toml"),
+        command_entry("x", &print_command("from-pinned-x")),
+    )
+    .unwrap();
+
+    let x_name = format!("x{}", env::consts::EXE_SUFFIX);
+    let cargo_x_name = format!("cargo-x{}", env::consts::EXE_SUFFIX);
+    let rustc_name = format!("rustc{}", env::consts::EXE_SUFFIX);
+    fs::copy(env!("CARGO_BIN_EXE_x"), bin_dir.join(&x_name)).unwrap();
+
+    let mut paths = vec![bin_dir.clone()];
+    let mut host_toolchain_has_cargo_x = false;
+    if let Some(existing) = env::var_os("PATH") {
+        for dir in env::split_paths(&existing) {
+            if dir.join(&cargo_x_name).exists() {
+                if dir.join(&rustc_name).exists() {
+                    host_toolchain_has_cargo_x = true;
+                    paths.push(dir);
+                }
+                continue;
+            }
+            paths.push(dir);
+        }
+    }
+    let joined_path = env::join_paths(paths).unwrap();
+    let rustup_home = env::var_os("RUSTUP_HOME").or_else(|| {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(|dir| PathBuf::from(dir).join(".rustup").into_os_string())
+    });
+    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    let run = |program: &std::ffi::OsStr, args: &[&str]| {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&root)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CARGO_HOME", home.path().join(".cargo-home"))
+            .env("PATH", &joined_path)
+            .env("X_TEST_BIN", env!("CARGO_BIN_EXE_x"));
+        if let Some(rustup) = &rustup_home {
+            cmd.env("RUSTUP_HOME", rustup);
+        }
+        cmd.output().unwrap()
+    };
+
+    let standalone_version =
+        run(bin_dir.join(&x_name).as_os_str(), &["--version"]);
+    assert!(
+        standalone_version.status.success(),
+        "{}",
+        stderr(&standalone_version)
+    );
+    assert_eq!(
+        stdout(&standalone_version),
+        format!("cargo-x {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let pinned_version = run(&cargo_bin, &["x", "--version"]);
+    assert!(
+        pinned_version.status.success(),
+        "stderr: {}",
+        stderr(&pinned_version)
+    );
+    assert_eq!(
+        stdout(&pinned_version),
+        format!("cargo-x {}", env!("CARGO_PKG_VERSION"))
+    );
+    if !host_toolchain_has_cargo_x {
+        assert!(
+            !stderr(&pinned_version).contains("shadowing"),
+            "unexpected shadowing warning: {}",
+            stderr(&pinned_version)
+        );
+    }
+
+    let pinned_x_task = run(&cargo_bin, &["x", "x"]);
+    assert!(
+        pinned_x_task.status.success(),
+        "stderr: {}",
+        stderr(&pinned_x_task)
+    );
+    assert_eq!(stdout(&pinned_x_task), "from-pinned-x");
+
+    let standalone_x_task = run(bin_dir.join(&x_name).as_os_str(), &["x"]);
+    assert!(
+        standalone_x_task.status.success(),
+        "stderr: {}",
+        stderr(&standalone_x_task)
+    );
+    assert_eq!(stdout(&standalone_x_task), "from-pinned-x");
+}

@@ -57,7 +57,7 @@ In an array, put `"{{args}}"` in its own element to insert the caller's argument
 | `deps` | Tasks to run in parallel before the main task. A failure stops the main task. Caller arguments are passed to the main command only. |
 | `confirm` | Ask before executing the command. |
 | `cache` | Skip command execution when the stored fingerprint of a prior successful run still matches. |
-| `inputs` | Files and directories to fingerprint, relative to the defining file. Defaults to the defining directory. |
+| `inputs` | Files and directories to fingerprint for cache and watch mode, relative to the defining file. Defaults to the defining directory. |
 
 For cache fingerprints, cargo-x checks input paths, sizes, and modification times, along with arguments and explicit execution settings. Use `inputs` to narrow the scope. Keep environment-dependent tasks uncached when their inherited environment can change the result. Add `.x-cache/` to the project's ignore file when enabling caching.
 
@@ -119,6 +119,16 @@ x = ["run", "--quiet", "--locked", "--package", "project-commands", "--"]
 ```
 
 Generate or update the workspace lockfile and commit it together with the entry point, Cargo configuration, and `x.toml`. Run `cargo x --version` and `cargo x --list` from the workspace root or a member. Cargo builds the pinned runner on first use. Use the workspace member name in the alias so it resolves from subdirectories, and keep that package name distinct from `cargo-x` so `cargo x x` forwards `x` to the task.
+
+### Coexisting with a global installation
+
+When a repository defines `[alias] x` in `.cargo/config.toml` and a global `cargo-x` executable is also on `PATH` (for example `~/.cargo/bin/cargo-x`), Cargo emits `user-defined alias 'x' is shadowing an external subcommand` and plans to make that conflict a hard error ([Cargo #10049](https://github.com/rust-lang/cargo/issues/10049)).
+
+Pinned repositories need no global installation. If a global `cargo-x` binary is already installed, remove it with `cargo uninstall cargo-x`. To keep a global runner for unpinned projects without shadowing workspace aliases, install only the standalone `x` binary:
+
+```sh
+cargo install cargo-x --locked --bin x
+```
 
 Tasks can invoke project-specific programs through the same file. For example, if the workspace has a `project-tools` package, register its generator like this.
 

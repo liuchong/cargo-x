@@ -195,9 +195,16 @@ pub fn start() -> Result<()> {
 /// with the returned code. Task names and runner flags must be Unicode. A task
 /// declared with a `cmd` array can receive platform-native argument strings.
 pub fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<i32> {
+    enum Action {
+        List,
+        Show(String),
+        CompCommands,
+    }
+
     let mut args = args.into_iter();
     let mut opts = handle::Opts::default();
     let mut auto_detect = true;
+    let mut action: Option<Action> = None;
     let cmd_name = loop {
         let Some(arg) = args.next() else { break None };
         match arg
@@ -213,16 +220,20 @@ pub fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<i32> {
                 return Ok(0);
             }
             "-l" | "--list" => {
-                let conf = config::get(auto_detect)?;
-                return Ok(handle::list(&conf));
+                if action.is_some() {
+                    bail!("conflicting display options");
+                }
+                action = Some(Action::List);
             }
             "-s" | "--show" => {
+                if action.is_some() {
+                    bail!("conflicting display options");
+                }
                 let name =
                     args.next().context("--show needs a command name")?;
                 let name =
                     name.to_str().context("task names must be Unicode")?;
-                let conf = config::get(auto_detect)?;
-                return Ok(handle::show(name, &conf));
+                action = Some(Action::Show(name.to_string()));
             }
             "--init" => {
                 init()?;
@@ -239,19 +250,30 @@ pub fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<i32> {
             }
             "--comp-commands" => {
                 // Hidden flag used by shell completion scripts.
-                let conf = config::get(auto_detect)?;
-                handle::comp_commands(&conf);
-                return Ok(0);
+                if action.is_some() {
+                    bail!("conflicting display options");
+                }
+                action = Some(Action::CompCommands);
             }
             "-n" | "--dry-run" => opts.dry_run = true,
             "-q" | "--quiet" => opts.quiet = true,
             "-w" | "--watch" => opts.watch = true,
             "--no-auto" => auto_detect = false,
-            "--" => break args.next(),
+            "--" => {
+                if action.is_some() {
+                    bail!("unexpected argument `--`");
+                }
+                break args.next();
+            }
             name if name.starts_with('-') && name.len() > 1 => {
                 bail!("unknown option `{name}`")
             }
-            _ => break Some(arg),
+            name => {
+                if action.is_some() {
+                    bail!("unexpected argument `{name}`");
+                }
+                break Some(arg);
+            }
         }
     };
 
@@ -262,12 +284,21 @@ pub fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<i32> {
     }
 
     let conf = config::get(auto_detect)?;
-    match cmd_name {
-        None => Ok(handle::list(&conf)),
-        Some(name) => {
-            let name = name.to_str().context("task names must be Unicode")?;
-            let cmd_args: Vec<_> = args.collect();
-            Ok(handle::run(name, &cmd_args, &conf, &opts))
+    match action {
+        Some(Action::List) => Ok(handle::list(&conf)),
+        Some(Action::Show(name)) => Ok(handle::show(&name, &conf)),
+        Some(Action::CompCommands) => {
+            handle::comp_commands(&conf);
+            Ok(0)
         }
+        None => match cmd_name {
+            None => Ok(handle::list(&conf)),
+            Some(name) => {
+                let name =
+                    name.to_str().context("task names must be Unicode")?;
+                let cmd_args: Vec<_> = args.collect();
+                Ok(handle::run(name, &cmd_args, &conf, &opts))
+            }
+        },
     }
 }

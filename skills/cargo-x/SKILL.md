@@ -5,7 +5,9 @@ description: Discover, inspect, run, or define project tasks with cargo-x. Use f
 
 # cargo-x
 
-Use the project-pinned `cargo x` entry point when the repository declares one. Otherwise use an installed `cargo x` or `x` at the version documented by the project. Follow the project's setup for a missing runner.
+Use the project-pinned `cargo x` entry point when the repository declares `[alias] x` in `.cargo/config.toml` — no global installation is needed. Outside pinned repositories, use an installed `x` or `cargo x` at the version documented by the project. Follow the project's setup for a missing runner.
+
+Do not install global `cargo-x` alongside repositories that pin `[alias] x`: having `cargo-x` on `PATH` triggers Cargo's `user-defined alias 'x' is shadowing an external subcommand` warning ([Cargo #10049](https://github.com/rust-lang/cargo/issues/10049)), which will become a hard error. If that warning appears, uninstall global `cargo-x` (`cargo uninstall cargo-x`), and if a global runner is still needed for unpinned projects, install only the standalone `x` binary with `cargo install cargo-x --locked --bin x`.
 
 ## Use existing tasks
 

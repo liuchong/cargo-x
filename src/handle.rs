@@ -143,7 +143,7 @@ pub fn list(conf: &Xconf) -> i32 {
         .commands
         .keys()
         .chain(conf.aliases.keys())
-        .map(|key| key.len())
+        .map(|key| key.chars().count())
         .max()
         .unwrap_or(0);
 
@@ -290,20 +290,24 @@ fn cache_file(command: &Command, name: &str) -> Option<PathBuf> {
         .map(|base| base.join(".x-cache").join(safe))
 }
 
+fn command_inputs(command: &Command) -> Vec<PathBuf> {
+    let base = command
+        .base_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    match &command.inputs {
+        Some(list) => list.iter().map(|p| base.join(p)).collect(),
+        None => vec![base],
+    }
+}
+
 /// Hash the inputs and the execution settings that can change the result.
 fn command_fingerprint(
     command: &Command,
     invocation: &Invocation<'_>,
     cwd: Option<&Path>,
 ) -> u64 {
-    let base = command
-        .base_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let inputs: Vec<PathBuf> = match &command.inputs {
-        Some(list) => list.iter().map(|p| base.join(p)).collect(),
-        None => vec![base],
-    };
+    let inputs = command_inputs(command);
     let files = fingerprint::fingerprint_inputs(&inputs);
 
     let mut hasher = DefaultHasher::new();
@@ -347,7 +351,9 @@ fn run_invocation(
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 == Some(fp);
             if hit {
-                eprintln!("`{name}` is up to date (cached)");
+                if !opts.quiet {
+                    eprintln!("`{name}` is up to date (cached)");
+                }
                 return 0;
             }
             cache_write = Some((path, fp));
@@ -513,27 +519,49 @@ fn run_inner(
     code
 }
 
-fn watch_dir(name: &str, conf: &Xconf) -> PathBuf {
+fn watch_inputs(name: &str, conf: &Xconf) -> Vec<PathBuf> {
     let resolved = resolve(name, conf).unwrap_or(name);
-    conf.commands
-        .get(resolved)
-        .and_then(|command| command.base_dir.clone())
-        .or_else(|| env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Some(command) = conf.commands.get(resolved) {
+        if command.inputs.is_some() || command.base_dir.is_some() {
+            return command_inputs(command);
+        }
+    }
+    vec![env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
 }
 
-/// Run the command, then re-run it whenever files change. Never returns.
-fn watch(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> ! {
+/// Run the command, then re-run it whenever its watched inputs change.
+fn watch(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> i32 {
+    let resolved = match resolve(name, conf) {
+        Ok(name) => name,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let Some(command) = conf.commands.get(resolved) else {
+        eprintln!("no such command <{resolved}>");
+        if !conf.is_empty() {
+            eprintln!("run `x --list` to see available commands");
+        }
+        return 1;
+    };
+    if matches!(command.kind, CommandKind::Seq(_)) && !args.is_empty() {
+        eprintln!(
+            "command <{resolved}> is a sequence; extra arguments are not supported"
+        );
+        return 1;
+    }
+
+    let inputs = watch_inputs(resolved, conf);
     eprintln!("watching for changes (ctrl-c to stop)");
     loop {
         let mut stack = Vec::new();
-        let _ = run_inner(name, args, conf, opts, &mut stack);
+        let _ = run_inner(resolved, args, conf, opts, &mut stack);
 
-        let dir = watch_dir(name, conf);
-        let fp = fingerprint::fingerprint_dir(&dir);
+        let fp = fingerprint::fingerprint_inputs(&inputs);
         loop {
             std::thread::sleep(Duration::from_millis(WATCH_POLL_MS));
-            if fingerprint::fingerprint_dir(&dir) != fp {
+            if fingerprint::fingerprint_inputs(&inputs) != fp {
                 eprintln!("change detected — re-running `{name}`");
                 break;
             }
@@ -543,7 +571,7 @@ fn watch(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> ! {
 
 pub fn run(name: &str, args: &[OsString], conf: &Xconf, opts: &Opts) -> i32 {
     if opts.watch {
-        watch(name, args, conf, opts);
+        return watch(name, args, conf, opts);
     }
     let mut stack = Vec::new();
     run_inner(name, args, conf, opts, &mut stack)

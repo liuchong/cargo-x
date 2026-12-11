@@ -66,7 +66,8 @@ pub fn fingerprint_inputs(inputs: &[PathBuf]) -> u64 {
 }
 
 /// Fingerprint a whole directory tree (skipping heavy/irrelevant dirs).
-pub fn fingerprint_dir(dir: &Path) -> u64 {
+#[cfg(test)]
+fn fingerprint_dir(dir: &Path) -> u64 {
     fingerprint_inputs(&[dir.to_path_buf()])
 }
 
